@@ -2952,17 +2952,54 @@ class Zappa:
             logger.error("Cognito:  Failed to update user pool", result)
 
         # Now we need to add a policy to the IAM that allows cognito access
-        result = self.create_event_permission(
-            lambda_name,
-            "cognito-idp.amazonaws.com",
-            "arn:aws:cognito-idp:{}:{}:userpool/{}".format(
-                self.aws_region,
-                self.sts_client.get_caller_identity().get("Account"),
-                user_pool,
-            ),
+        self.update_cognito_permission(lambda_name, user_pool)
+
+    def update_cognito_permission(self, lambda_name, user_pool):
+        """
+        Allow the Cognito user pool to invoke the Lambda function,
+        keeping one resource policy statement per user pool.
+
+        The statement id is derived from the user pool id, so a repeated update finds the statement
+        in place instead of adding another one. Statements for the same user pool under any other id
+        are removed first: earlier versions added one with a random id on every update.
+        https://github.com/zappa/Zappa/issues/1495
+        """
+        principal = "cognito-idp.amazonaws.com"
+        source_arn = "arn:aws:cognito-idp:{}:{}:userpool/{}".format(
+            self.aws_region,
+            self.sts_client.get_caller_identity().get("Account"),
+            user_pool,
         )
-        if result["ResponseMetadata"]["HTTPStatusCode"] != 201:
-            logger.error("Cognito:  Failed to update lambda permission", result)
+        statement_id = "cognito-{}".format(user_pool)
+
+        try:
+            policy_response = self.lambda_client.get_policy(FunctionName=lambda_name)
+            for s in json.loads(policy_response["Policy"])["Statement"]:
+                statement_principal = s.get("Principal", {})
+                if (
+                    s["Sid"] != statement_id
+                    and isinstance(statement_principal, dict)
+                    and statement_principal.get("Service") == principal
+                    and source_arn in s.get("Condition", {}).get("ArnLike", {}).values()
+                ):
+                    delete_response = self.lambda_client.remove_permission(FunctionName=lambda_name, StatementId=s["Sid"])
+                    if delete_response["ResponseMetadata"]["HTTPStatusCode"] != 204:
+                        logger.error("Cognito:  Failed to delete an obsolete policy statement: {}".format(delete_response))
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ResourceNotFoundException":
+                logger.debug("No policy found, must be first run.")
+            else:
+                logger.error("Unexpected client error {}".format(e.args[0]))
+
+        try:
+            result = self.create_event_permission(lambda_name, principal, source_arn, statement_id=statement_id)
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceConflictException":
+                raise
+            logger.debug("Cognito:  Lambda permission {} is already in place".format(statement_id))
+            return
+        if not result:
+            logger.error("Cognito:  Failed to update lambda permission")
 
     def delete_stack(self, name, wait=False):
         """
@@ -3524,10 +3561,12 @@ class Zappa:
     # CloudWatch Events
     ##
 
-    def create_event_permission(self, lambda_name, principal, source_arn):
+    def create_event_permission(self, lambda_name, principal, source_arn, statement_id=None):
         """
         Create permissions to link to an event.
         Related: http://docs.aws.amazon.com/lambda/latest/dg/with-s3-example-configure-event-source.html
+
+        The statement gets a random id unless 'statement_id' is given.
         """
         logger.debug("Adding new permission to invoke Lambda function: {}".format(lambda_name))
 
@@ -3535,7 +3574,7 @@ class Zappa:
 
         permission_response = self.lambda_client.add_permission(
             FunctionName=lambda_name,
-            StatementId="".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(8)),
+            StatementId=statement_id or "".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(8)),
             Action="lambda:InvokeFunction",
             Principal=principal,
             SourceArn=source_arn,

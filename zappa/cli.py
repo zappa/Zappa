@@ -1324,7 +1324,8 @@ class ZappaCLI:
         self.schedule()
 
         # Update any cognito pool with the lambda arn
-        # do this after schedule as schedule clears the lambda policy and we need to add one
+        # schedule only clears the events.amazonaws.com statements of the lambda policy,
+        # update_cognito keeps a single cognito-idp.amazonaws.com statement per user pool
         self.update_cognito_triggers()
 
         self.callback("post")

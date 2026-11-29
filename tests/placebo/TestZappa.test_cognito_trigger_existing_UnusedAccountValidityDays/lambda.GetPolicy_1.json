@@ -1,0 +1,22 @@
+{
+    "status_code": 404,
+    "data": {
+        "ResponseMetadata": {
+            "RequestId": "ae7c2c1f-d365-11e7-ba13-8135763ed363",
+            "HTTPStatusCode": 404,
+            "HTTPHeaders": {
+                "date": "Mon, 27 Nov 2017 11:25:33 GMT",
+                "content-type": "application/json",
+                "content-length": "112",
+                "connection": "keep-alive",
+                "x-amzn-requestid": "ae7c2c1f-d365-11e7-ba13-8135763ed363",
+                "x-amzn-errortype": "ResourceNotFoundException"
+            },
+            "RetryAttempts": 0
+        },
+        "Error": {
+            "Message": "Policy not found: arn:aws:lambda:us-east-1:12345:function:Zappa-Trigger-Test",
+            "Code": "ResourceNotFoundException"
+        }
+    }
+}

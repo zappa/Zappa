@@ -1,0 +1,19 @@
+{
+    "status_code": 200,
+    "data": {
+        "ResponseMetadata": {
+            "RequestId": "ae7c2c1f-d365-11e7-ba13-8135763ed363",
+            "HTTPStatusCode": 200,
+            "HTTPHeaders": {
+                "date": "Mon, 27 Nov 2017 11:25:33 GMT",
+                "content-type": "application/json",
+                "content-length": "420",
+                "connection": "keep-alive",
+                "x-amzn-requestid": "ae7c2c1f-d365-11e7-ba13-8135763ed363"
+            },
+            "RetryAttempts": 0
+        },
+        "Policy": "{\"Version\":\"2012-10-17\",\"Id\":\"default\",\"Statement\":[{\"Sid\":\"9UFS02MW\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"cognito-idp.amazonaws.com\"},\"Action\":\"lambda:InvokeFunction\",\"Resource\":\"arn:aws:lambda:us-east-1:12345:function:Zappa-Trigger-Test\",\"Condition\":{\"ArnLike\":{\"AWS:SourceArn\":\"arn:aws:cognito-idp:us-east-1:12345:userpool/us-east-1_9jUv74DH8\"}}}]}",
+        "RevisionId": "5d3ff2a1-4a0b-4b7c-9d0e-8f6f0b2f6c11"
+    }
+}

@@ -4988,6 +4988,141 @@ class TestZappa(unittest.TestCase):
         boto_mock.client().get_policy.assert_not_called()
         boto_mock.client().remove_permission.assert_not_called()
 
+    # Issue #1495: update_cognito adds a duplicate cognito-idp Lambda permission on every zappa update
+    # https://github.com/zappa/Zappa/issues/1495
+    def _cognito_permission_zappa(self, statements):
+        """
+        Return a Zappa whose mocked Lambda client keeps the given resource policy statements,
+        failing add_permission on an existing statement id and get_policy on an empty policy like Lambda does.
+        """
+        zappa_core = Zappa(
+            boto_session=mock.MagicMock(),
+            profile_name="test",
+            aws_region="us-east-1",
+            load_credentials=True,
+        )
+        zappa_core.aws_region = "us-east-1"
+        zappa_core.sts_client.get_caller_identity.return_value = {"Account": "12345"}
+        zappa_core.cognito_client.describe_user_pool.return_value = {
+            "UserPool": {"Policies": {"PasswordPolicy": {}}, "AdminCreateUserConfig": {}}
+        }
+        zappa_core.cognito_client.update_user_pool.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+        def client_error(code, operation):
+            return botocore.exceptions.ClientError({"Error": {"Code": code, "Message": code}}, operation)
+
+        def get_policy(FunctionName):
+            if not statements:
+                raise client_error("ResourceNotFoundException", "GetPolicy")
+            return {"ResponseMetadata": {"HTTPStatusCode": 200}, "Policy": json.dumps({"Statement": statements})}
+
+        def add_permission(FunctionName, StatementId, Action, Principal, SourceArn, SourceAccount):
+            if any(s["Sid"] == StatementId for s in statements):
+                raise client_error("ResourceConflictException", "AddPermission")
+            statements.append(
+                {
+                    "Sid": StatementId,
+                    "Effect": "Allow",
+                    "Principal": {"Service": Principal},
+                    "Action": Action,
+                    "Resource": "arn:aws:lambda:us-east-1:12345:function:{}".format(FunctionName),
+                    "Condition": {
+                        "StringEquals": {"AWS:SourceAccount": SourceAccount},
+                        "ArnLike": {"AWS:SourceArn": SourceArn},
+                    },
+                }
+            )
+            return {"ResponseMetadata": {"HTTPStatusCode": 201}}
+
+        def remove_permission(FunctionName, StatementId):
+            statements[:] = [s for s in statements if s["Sid"] != StatementId]
+            return {"ResponseMetadata": {"HTTPStatusCode": 204}}
+
+        zappa_core.lambda_client.get_policy.side_effect = get_policy
+        zappa_core.lambda_client.add_permission.side_effect = add_permission
+        zappa_core.lambda_client.remove_permission.side_effect = remove_permission
+        return zappa_core
+
+    @staticmethod
+    def _policy_statement(sid, service, source_arn):
+        return {
+            "Sid": sid,
+            "Effect": "Allow",
+            "Principal": {"Service": service},
+            "Action": "lambda:InvokeFunction",
+            "Resource": "arn:aws:lambda:us-east-1:12345:function:zappa-test",
+            "Condition": {"ArnLike": {"AWS:SourceArn": source_arn}},
+        }
+
+    @mock.patch("botocore.client")
+    def test_update_cognito_keeps_one_permission_per_user_pool(self, client):
+        """Repeated update_cognito calls leave one cognito-idp statement for each user pool."""
+        statements = []
+        zappa_core = self._cognito_permission_zappa(statements)
+        lambda_arn = "arn:aws:lambda:us-east-1:12345:function:zappa-test"
+
+        for _ in range(3):
+            zappa_core.update_cognito("zappa-test", "us-east-1_9jUv74DH8", {"PreSignUp"}, lambda_arn)
+            zappa_core.update_cognito("zappa-test", "us-east-1_AbCdEfGhI", {"PreSignUp"}, lambda_arn)
+
+        self.assertEqual(
+            [(s["Sid"], s["Principal"]["Service"], s["Condition"]["ArnLike"]["AWS:SourceArn"]) for s in statements],
+            [
+                (
+                    "cognito-us-east-1_9jUv74DH8",
+                    "cognito-idp.amazonaws.com",
+                    "arn:aws:cognito-idp:us-east-1:12345:userpool/us-east-1_9jUv74DH8",
+                ),
+                (
+                    "cognito-us-east-1_AbCdEfGhI",
+                    "cognito-idp.amazonaws.com",
+                    "arn:aws:cognito-idp:us-east-1:12345:userpool/us-east-1_AbCdEfGhI",
+                ),
+            ],
+        )
+        zappa_core.lambda_client.remove_permission.assert_not_called()
+
+    @mock.patch("botocore.client")
+    def test_update_cognito_removes_duplicate_permissions_of_the_user_pool(self, client):
+        """Statements earlier versions added under random ids are replaced; other statements are kept."""
+        pool_arn = "arn:aws:cognito-idp:us-east-1:12345:userpool/us-east-1_9jUv74DH8"
+        other_pool_arn = "arn:aws:cognito-idp:us-east-1:12345:userpool/us-east-1_AbCdEfGhI"
+        statements = [
+            self._policy_statement("OKK4V1TY", "cognito-idp.amazonaws.com", pool_arn),
+            self._policy_statement("XT4UUUUD", "cognito-idp.amazonaws.com", pool_arn),
+            self._policy_statement("B7Q2M0ZP", "cognito-idp.amazonaws.com", other_pool_arn),
+            self._policy_statement("J3N8R5WK", "events.amazonaws.com", "arn:aws:events:us-east-1:12345:rule/zappa-test-rule"),
+            {
+                "Sid": "FunctionURLAllowPublicAccess",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "lambda:InvokeFunctionUrl",
+                "Resource": "arn:aws:lambda:us-east-1:12345:function:zappa-test",
+            },
+        ]
+        zappa_core = self._cognito_permission_zappa(statements)
+
+        zappa_core.update_cognito(
+            "zappa-test", "us-east-1_9jUv74DH8", {"PreSignUp"}, "arn:aws:lambda:us-east-1:12345:function:zappa-test"
+        )
+
+        self.assertEqual(
+            [s["Sid"] for s in statements],
+            ["B7Q2M0ZP", "J3N8R5WK", "FunctionURLAllowPublicAccess", "cognito-us-east-1_9jUv74DH8"],
+        )
+
+    @mock.patch("botocore.client")
+    def test_update_cognito_permission_raises_other_client_errors(self, client):
+        """Only an existing statement id is treated as "already in place"."""
+        zappa_core = self._cognito_permission_zappa([])
+        zappa_core.lambda_client.add_permission.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "PolicyLengthExceededException", "Message": "The final policy size is bigger than the limit."}},
+            "AddPermission",
+        )
+
+        with self.assertRaises(botocore.exceptions.ClientError):
+            zappa_core.update_cognito_permission("zappa-test", "us-east-1_9jUv74DH8")
+
     # Issue #1407: API Gateway v2 update returns 500 on status check
     # https://github.com/zappa/Zappa/issues/1407
     @mock.patch("botocore.client")
