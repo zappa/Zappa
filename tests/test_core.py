@@ -5602,8 +5602,10 @@ class TestUpdateCognito(unittest.TestCase):
             }
         )
 
-        with self.assertLogs("zappa.core", level="DEBUG"):
+        with self.assertLogs("zappa.core", level="DEBUG") as cm:
             z.update_cognito("my-lambda", "us-east-1_PoolId", ["PostConfirmation"], new_arn)
+
+        self.assertTrue(any("LambdaConfig:" in line for line in cm.output))
 
         z.cognito_client.update_user_pool.assert_called_once_with(
             UserPoolId="us-east-1_PoolId",
