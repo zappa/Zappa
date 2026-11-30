@@ -1,5 +1,9 @@
 # Zappa Changelog
 
+## Unreleased
+
+* Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
+
 ## 0.63.1
 
 * Add support for the Python 3.15 runtime (#1500, #1491)
