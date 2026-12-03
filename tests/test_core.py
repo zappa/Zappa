@@ -28,6 +28,7 @@ from click.exceptions import ClickException
 from click.globals import resolve_color_default
 from packaging import version
 
+from zappa import SUPPORTED_VERSIONS
 from zappa.cli import ZappaCLI, disable_click_colors, shamelessly_promote
 from zappa.core import (
     ALB_LAMBDA_ALIAS,
@@ -49,7 +50,11 @@ from zappa.letsencrypt import (
     register_account,
     sign_certificate,
 )
-from zappa.utilities import DEFAULT_EFS_MOUNT_POINT
+from zappa.utilities import (
+    DEFAULT_EFS_MOUNT_POINT,
+    get_runtime_from_python_version,
+    get_venv_from_python_version,
+)
 from zappa.wsgi import common_log, create_wsgi_request
 
 from .utils import get_sys_versioninfo
@@ -108,6 +113,37 @@ class TestZappa(unittest.TestCase):
             path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
             self.assertTrue(os.path.isfile(path))
             os.remove(path)
+
+    def test_create_lambda_package_without_venv(self):
+        # `--no_venv`: no virtualenv detected, so the running interpreter's environment is packaged
+        with mock.patch("zappa.core.Zappa.get_current_venv", return_value=None), mock.patch(
+            "zappa.core.Zappa.get_installed_packages", return_value={}
+        ):
+            z = Zappa(runtime="python3.13")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+    def test_create_lambda_package_without_venv_keeps_project_folder_named_like_prefix(self):
+        # Interpreter environment `<root>/usr/local` must not exclude the project folder `local`
+        handler_file = os.path.realpath(__file__)
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            prefix = Path(tempdir) / "usr" / "local"
+            (prefix / "lib" / get_venv_from_python_version() / "site-packages").mkdir(parents=True)
+            project = Path(tempdir) / "project"
+            (project / "local").mkdir(parents=True)
+            (project / "local" / "module.py").write_text("VALUE = 1\n")
+            try:
+                os.chdir(project)
+                with mock.patch("zappa.core.Zappa.get_current_venv", return_value=None), mock.patch(
+                    "zappa.core.Zappa.get_installed_packages", return_value={}
+                ), mock.patch.object(sys, "prefix", str(prefix)):
+                    path = Zappa(runtime="python3.13").create_lambda_zip(handler_file=handler_file)
+                with zipfile.ZipFile(path) as lambda_zip:
+                    self.assertIn("local/module.py", lambda_zip.namelist())
+            finally:
+                os.chdir(current_dir)
 
     def test_get_manylinux_python39(self):
         z = Zappa(runtime="python3.9")
@@ -267,6 +303,33 @@ class TestZappa(unittest.TestCase):
             return_value=mock_installed_packages,
         ):
             z = Zappa(runtime="python3.14")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+    def test_get_manylinux_python315(self):
+        z = Zappa(runtime="python3.15")
+        self.assertIsNotNone(z.get_cached_manylinux_wheel("psycopg-binary", "3.3.9"))
+        self.assertIsNone(z.get_cached_manylinux_wheel("derp_no_such_thing", "0.0"))
+
+        # mock with a known manylinux wheel package so that code for downloading them gets invoked
+        mock_installed_packages = {"psycopg-binary": "3.3.9"}
+        with mock.patch(
+            "zappa.core.Zappa.get_installed_packages",
+            return_value=mock_installed_packages,
+        ):
+            z = Zappa(runtime="python3.15")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+        # same, but with an ABI3 package
+        mock_installed_packages = {"cryptography": "46.0.3"}
+        with mock.patch(
+            "zappa.core.Zappa.get_installed_packages",
+            return_value=mock_installed_packages,
+        ):
+            z = Zappa(runtime="python3.15")
             path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
             self.assertTrue(os.path.isfile(path))
             os.remove(path)
@@ -5468,6 +5531,54 @@ class TestZappa(unittest.TestCase):
         except RuntimeError:
             self.fail()
 
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "False"})
+    def test_unsupported_newer_version_error(self):
+        from importlib import reload
+
+        _, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            with self.assertRaises(RuntimeError):
+                import zappa
+
+                reload(zappa)
+
+    def test_get_runtime_from_python_version_supported(self):
+        for major, minor in SUPPORTED_VERSIONS:
+            with self.subTest(minor=minor), mock.patch("sys.version_info", get_sys_versioninfo(minor)):
+                self.assertEqual(get_runtime_from_python_version(), f"python{major}.{minor}")
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "False"})
+    def test_get_runtime_from_python_version_not_yet_supported(self):
+        _, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            with self.assertRaisesRegex(ValueError, "not yet supported"):
+                get_runtime_from_python_version()
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "True"})
+    def test_get_runtime_from_python_version_newer_version_when_in_docker(self):
+        major, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            self.assertEqual(get_runtime_from_python_version(), f"python{major}.{newest_minor + 1}")
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "True"})
+    def test_get_runtime_from_python_version_no_longer_supported_when_in_docker(self):
+        _, oldest_minor = min(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(oldest_minor - 1)):
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                get_runtime_from_python_version()
+
+    def test_load_settings_runtime_defaults_to_python_version(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "ttt888"
+        zappa_cli.load_settings("test_settings.json")
+        self.assertEqual(zappa_cli.runtime, get_runtime_from_python_version())
+
+    def test_get_runtime_from_python_version_no_longer_supported(self):
+        _, oldest_minor = min(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(oldest_minor - 1)):
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                get_runtime_from_python_version()
+
     def test_wsgi_query_string_unquoted(self):
         event = {
             "body": None,
@@ -5655,6 +5766,101 @@ class TestUploadToS3ErrorHandling(unittest.TestCase):
         with self.assertRaises(botocore.exceptions.ClientError):
             z.upload_to_s3("/tmp/fake.zip", "my-bucket")
         z.s3_client.create_bucket.assert_not_called()
+
+
+class TestUpdateCognito(unittest.TestCase):
+    """Tests for Zappa.update_cognito LambdaConfig merging (#1494)"""
+
+    def _make_zappa(self, user_pool_description):
+        z = Zappa(aws_region="us-east-1", load_credentials=False)
+        z.cognito_client = mock.MagicMock()
+        z.cognito_client.describe_user_pool.return_value = {"UserPool": user_pool_description}
+        z.cognito_client.update_user_pool.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        z.sts_client = mock.MagicMock()
+        z.sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
+        z.lambda_client = mock.MagicMock()
+        z.lambda_client.add_permission.return_value = {"ResponseMetadata": {"HTTPStatusCode": 201}}
+        return z
+
+    def test_update_cognito_merges_new_trigger_with_existing_lambda_config(self):
+        existing_arn = "arn:aws:lambda:us-east-1:123456789012:function:existing-pre-signup"
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        existing_lambda_config = {"PreSignUp": existing_arn}
+        z = self._make_zappa(
+            {
+                "LambdaConfig": existing_lambda_config,
+                "Policies": {"PasswordPolicy": {"MinimumLength": 8}},
+                "AdminCreateUserConfig": {"UnusedAccountValidityDays": 7},
+            }
+        )
+
+        with self.assertLogs("zappa.core", level="DEBUG") as cm:
+            z.update_cognito("my-lambda", "us-east-1_PoolId", ["PostConfirmation"], new_arn)
+
+        self.assertTrue(any("LambdaConfig:" in line for line in cm.output))
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={"PreSignUp": existing_arn, "PostConfirmation": new_arn},
+            Policies={"PasswordPolicy": {"MinimumLength": 8, "TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+        self.assertEqual(existing_lambda_config, {"PreSignUp": existing_arn})
+        z.lambda_client.add_permission.assert_called_once()
+        perm_kwargs = z.lambda_client.add_permission.call_args.kwargs
+        self.assertEqual(perm_kwargs["FunctionName"], "my-lambda")
+        self.assertEqual(perm_kwargs["Principal"], "cognito-idp.amazonaws.com")
+        self.assertEqual(perm_kwargs["SourceArn"], "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_PoolId")
+        self.assertEqual(perm_kwargs["SourceAccount"], "123456789012")
+
+    def test_update_cognito_overwrites_existing_trigger_and_preserves_others(self):
+        old_pre_signup_arn = "arn:aws:lambda:us-east-1:123456789012:function:old-pre-signup"
+        custom_msg_arn = "arn:aws:lambda:us-east-1:123456789012:function:custom-message"
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        existing_lambda_config = {"PreSignUp": old_pre_signup_arn, "CustomMessage": custom_msg_arn}
+        z = self._make_zappa(
+            {
+                "LambdaConfig": existing_lambda_config,
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {"UnusedAccountValidityDays": 7},
+            }
+        )
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp", "PostConfirmation"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={
+                "PreSignUp": new_arn,
+                "CustomMessage": custom_msg_arn,
+                "PostConfirmation": new_arn,
+            },
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+        self.assertEqual(
+            existing_lambda_config,
+            {"PreSignUp": old_pre_signup_arn, "CustomMessage": custom_msg_arn},
+        )
+
+    def test_update_cognito_initializes_lambda_config_when_absent_or_empty(self):
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        for extra in ({}, {"LambdaConfig": {}}):
+            user_pool = {
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+                **extra,
+            }
+            z = self._make_zappa(user_pool)
+
+            z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp", "PostConfirmation"], new_arn)
+
+            z.cognito_client.update_user_pool.assert_called_once_with(
+                UserPoolId="us-east-1_PoolId",
+                LambdaConfig={"PreSignUp": new_arn, "PostConfirmation": new_arn},
+                Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                AdminCreateUserConfig={},
+            )
 
 
 if __name__ == "__main__":
