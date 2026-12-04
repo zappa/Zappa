@@ -5582,6 +5582,7 @@ class TestUpdateCognito(unittest.TestCase):
     def _make_zappa(self, user_pool_description):
         z = Zappa(aws_region="us-east-1", load_credentials=False)
         z.cognito_client = mock.MagicMock()
+        z.cognito_client.meta.service_model = botocore.session.get_session().get_service_model("cognito-idp")
         z.cognito_client.describe_user_pool.return_value = {"UserPool": user_pool_description}
         z.cognito_client.update_user_pool.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
         z.sts_client = mock.MagicMock()
@@ -5669,6 +5670,39 @@ class TestUpdateCognito(unittest.TestCase):
                 Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
                 AdminCreateUserConfig={},
             )
+
+    def test_update_cognito_keeps_pool_settings_outside_the_old_attribute_list(self):
+        # UpdateUserPool resets every attribute left out of the request (#1496).
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        kept = {
+            "DeletionProtection": "ACTIVE",
+            "AccountRecoverySetting": {"RecoveryMechanisms": [{"Priority": 1, "Name": "admin_only"}]},
+            "UserAttributeUpdateSettings": {"AttributesRequireVerificationBeforeUpdate": ["email"]},
+            "UserPoolAddOns": {"AdvancedSecurityMode": "ENFORCED"},
+            "UserPoolTier": "PLUS",
+        }
+        z = self._make_zappa(
+            {
+                "Id": "us-east-1_PoolId",
+                "Name": "my-pool",
+                "Arn": "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_PoolId",
+                "EstimatedNumberOfUsers": 3,
+                "SchemaAttributes": [{"Name": "email"}],
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+                **kept,
+            }
+        )
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={"PreSignUp": new_arn},
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+            **kept,
+        )
 
 
 if __name__ == "__main__":
