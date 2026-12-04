@@ -3,6 +3,7 @@
 ## Unreleased
 
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
+* Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute `UpdateUserPool` accepts is now copied from the pool (#1496)
 
 ## 0.63.1
 
