@@ -78,6 +78,18 @@ DEFAULT_APP_FUNCTION = "app.app"
 DEFAULT_EXCLUDES = ["boto3", "dateutil", "botocore", "s3transfer", "concurrent"]
 DEFAULT_NUM_RETAINED_VERSIONS = 5
 
+# Non-interactive mode (CI, coding agents, piped stdin): prompts fail fast instead of blocking.
+NONINTERACTIVE_ENV_VAR = "ZAPPA_NONINTERACTIVE"
+TRUTHY_ENV_VALUES = ("1", "true", "yes")
+FALSY_ENV_VALUES = ("", "0", "false", "no")
+# ZAPPA_* environment variables that control the CLI and are not stage settings.
+CLI_CONTROL_ENV_VARS = (NONINTERACTIVE_ENV_VAR,)
+YES_HELP = "Auto-confirm prompts."
+INIT_NONINTERACTIVE_HINT = (
+    "init needs an interactive terminal: generate the settings file instead with "
+    "`zappa settings --stage dev --config app_function=app.app --config s3_bucket=<bucket> > zappa_settings.json`"
+)
+
 
 ##
 # Main Input Processing
@@ -257,6 +269,7 @@ class ZappaCLI:
         # https://github.com/Miserlou/Zappa/issues/891
         group.add_argument("--disable_progress", action="store_true", help="Disable progress bars.")
         group.add_argument("--no_venv", action="store_true", help="Skip venv check.")
+        group.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
         group.add_argument(
             "--create-settings",
             action="store_true",
@@ -273,7 +286,6 @@ class ZappaCLI:
             action="store_true",
             help=("Gets new Let's Encrypt certificates, but prints them to console." "Does not update API Gateway domains."),
         )
-        cert_parser.add_argument("-y", "--yes", action="store_true", help="Auto confirm yes.")
 
         ##
         # Deploy
@@ -293,7 +305,8 @@ class ZappaCLI:
         ##
         # Init
         ##
-        subparsers.add_parser("init", help="Initialize Zappa app.")
+        init_parser = subparsers.add_parser("init", help="Initialize Zappa app.")
+        init_parser.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
 
         ##
         # Settings
@@ -305,6 +318,7 @@ class ZappaCLI:
             "--config", action="append", help="Configuration setting in format key=value (e.g., --config binary_support=false)"
         )
         settings_parser.add_argument("--stage", default="dev", help="Stage environment name (default: dev)")
+        settings_parser.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
 
         ##
         # Package
@@ -467,7 +481,6 @@ class ZappaCLI:
             action="store_true",
             help=("Removes log groups of api gateway and lambda task" " during the undeployment."),
         )
-        undeploy_parser.add_argument("-y", "--yes", action="store_true", help="Auto confirm yes.")
 
         ##
         # Unschedule
@@ -556,7 +569,9 @@ class ZappaCLI:
 
         self.command = args.command
 
-        self.disable_progress = self.vargs.get("disable_progress")
+        # Progress bars and the PyPI update check only help a person watching a terminal.
+        interactive = is_interactive()
+        self.disable_progress = self.vargs.get("disable_progress") or not interactive
         if self.vargs.get("quiet"):
             self.silence()
 
@@ -564,7 +579,11 @@ class ZappaCLI:
         # (Settings-based interactions will fail
         # before a project has been initialized.)
         if self.command == "init":
-            self.init()
+            try:
+                self.init()
+            except ClickException as e:
+                e.show()
+                sys.exit(e.exit_code)
             return
 
         if self.command == "settings":
@@ -572,7 +591,7 @@ class ZappaCLI:
             return
 
         # Make sure there isn't a new version available
-        if not self.vargs.get("json"):
+        if not self.vargs.get("json") and interactive:
             self.check_for_update()
 
         # Load and Validate Settings File
@@ -1423,10 +1442,8 @@ class ZappaCLI:
         Tear down an existing deployment.
         """
 
-        if not no_confirm:  # pragma: no cover
-            confirm = input("Are you sure you want to undeploy? [y/n] ")
-            if confirm != "y":
-                return
+        if not self._confirm("undeploy", "Are you sure you want to undeploy? [y/n] ", auto_confirm=no_confirm):
+            return
 
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
@@ -1913,6 +1930,33 @@ class ZappaCLI:
         else:
             return True
 
+    def _require_interactive(self, fallback: str) -> None:
+        """
+        Raise instead of blocking on stdin when nobody can answer a prompt.
+        `fallback` tells the user what to run instead.
+        """
+        reason = get_noninteractive_reason()
+        if reason:
+            raise ClickException(f"{fallback} (non-interactive session detected: {reason})")
+
+    def _prompt(self, message: str, fallback: str) -> str:
+        """
+        Read one answer from stdin; every CLI prompt goes through here.
+        """
+        self._require_interactive(fallback)
+        return input(message)
+
+    def _confirm(self, command: str, message: str, auto_confirm: bool = False) -> bool:
+        """
+        Ask a [y/n] question. `auto_confirm` (--yes) answers yes without asking.
+        """
+        if auto_confirm:
+            return True
+        return self._prompt(message, f"{command} needs confirmation: re-run with --yes") == "y"
+
+    def _init_prompt(self, message: str) -> str:
+        return self._prompt(message, INIT_NONINTERACTIVE_HINT)
+
     def _get_init_env(self) -> str:
         # Create Env
         while True:
@@ -1925,7 +1969,7 @@ class ZappaCLI:
                 + click.style("production", bold=True)
                 + "'."
             )
-            env = input("What do you want to call this environment (default 'dev'): ") or "dev"
+            env = self._init_prompt("What do you want to call this environment (default 'dev'): ") or "dev"
             try:
                 self.check_stage_name(env)
                 break
@@ -1936,7 +1980,7 @@ class ZappaCLI:
     def _get_init_profile(self, default_profile: str, profiles: dict, profile_names: list) -> tuple[str, dict]:
         while True:
             profile_name = (
-                input(
+                self._init_prompt(
                     "We found the following profiles: {}, and {}. "
                     "Which would you like us to use? (default '{}'): ".format(
                         ", ".join(profile_names[:-1]),
@@ -1955,7 +1999,9 @@ class ZappaCLI:
 
     def _get_init_bucket(self, default_bucket: str) -> str:
         while True:
-            bucket = input("What do you want to call your bucket? (default '%s'): " % default_bucket) or default_bucket
+            bucket = (
+                self._init_prompt("What do you want to call your bucket? (default '%s'): " % default_bucket) or default_bucket
+            )
 
             if is_valid_bucket_name(bucket):
                 break
@@ -1991,10 +2037,12 @@ class ZappaCLI:
                         bold=True,
                     )
                 )
-                django_settings = input("Where are your project's settings? (default '%s'): " % matches[0]) or matches[0]
+                django_settings = (
+                    self._init_prompt("Where are your project's settings? (default '%s'): " % matches[0]) or matches[0]
+                )
             else:
                 click.echo("(This will likely be something like 'your_project.settings')")
-                django_settings = input("Where are your project's settings?: ")
+                django_settings = self._init_prompt("Where are your project's settings?: ")
         return django_settings  # type: ignore
 
     def _get_init_app_function(self, matches: list[str]) -> str:  # type: ignore
@@ -2009,15 +2057,15 @@ class ZappaCLI:
                         bold=True,
                     )
                 )
-                app_function = input("Where is your app's function? (default '%s'): " % matches[0]) or matches[0]
+                app_function = self._init_prompt("Where is your app's function? (default '%s'): " % matches[0]) or matches[0]
             else:
-                app_function = input("Where is your app's function?: ")
+                app_function = self._init_prompt("Where is your app's function?: ")
         return app_function  # type: ignore
 
     def _get_init_global_settings(self) -> tuple[str, bool]:
         global_deployment = False
         while True:
-            global_type = input(
+            global_type = self._init_prompt(
                 "Would you like to deploy this application "
                 + click.style("globally", bold=True)
                 + "? (default 'n') [y/n/(p)rimary]: "
@@ -2033,7 +2081,12 @@ class ZappaCLI:
         return global_type, global_deployment
 
     def _get_init_confirm(self) -> str:
-        confirm = input("\nDoes this look " + click.style("okay", bold=True, fg="green") + "? (default 'y') [y/n]: ") or "yes"
+        if self.vargs and self.vargs.get("yes"):
+            return "yes"
+        confirm = (
+            self._init_prompt("\nDoes this look " + click.style("okay", bold=True, fg="green") + "? (default 'y') [y/n]: ")
+            or "yes"
+        )
         return confirm
 
     def init(self, settings_file: str = "zappa_settings.json"):
@@ -2052,6 +2105,9 @@ class ZappaCLI:
             raise ClickException(
                 "This project already has a " + click.style("{0!s} file".format(settings_file), fg="red", bold=True) + "!"
             )
+
+        # Fail before the first question when nobody can answer it.
+        self._require_interactive(INIT_NONINTERACTIVE_HINT)
 
         # Explain system.
         click.echo(
@@ -2301,7 +2357,7 @@ class ZappaCLI:
 
         # Read environment variables with specified prefix
         for key, value in os.environ.items():
-            if key.startswith(env_prefix):
+            if key.startswith(env_prefix) and key not in CLI_CONTROL_ENV_VARS:
                 config_key = key[len(env_prefix) :].lower()  # Remove prefix and convert to lowercase
                 config[config_key] = self._parse_config_value(value)
 
@@ -2393,10 +2449,8 @@ class ZappaCLI:
                 "Can't certify a domain without " + click.style("domain", fg="red", bold=True) + " configured!"
             )
 
-        if not no_confirm:  # pragma: no cover
-            confirm = input("Are you sure you want to certify? [y/n] ")
-            if confirm != "y":
-                return
+        if not self._confirm("certify", "Are you sure you want to certify? [y/n] ", auto_confirm=no_confirm):
+            return
 
         # Make sure this isn't already deployed.
         deployed_versions = self.zappa.get_lambda_function_versions(self.lambda_name)
@@ -3708,6 +3762,30 @@ def shamelessly_promote():
     )
     click.echo("Love!,")
     click.echo(" ~ Team " + click.style("Zappa", bold=True) + "!")
+
+
+def get_noninteractive_reason() -> Optional[str]:
+    """
+    Return why this session cannot answer prompts, or None when it can.
+    """
+    if os.environ.get(NONINTERACTIVE_ENV_VAR, "").strip().lower() in TRUTHY_ENV_VALUES:
+        return f"{NONINTERACTIVE_ENV_VAR} is set"
+    if os.environ.get("CI", "").strip().lower() not in FALSY_ENV_VALUES:
+        return "CI is set"
+    try:
+        stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
+    except ValueError:  # stdin is closed
+        stdin_is_tty = False
+    if not stdin_is_tty:
+        return "stdin is not a TTY"
+    return None
+
+
+def is_interactive() -> bool:
+    """
+    True when a user can answer prompts on stdin.
+    """
+    return get_noninteractive_reason() is None
 
 
 def disable_click_colors():

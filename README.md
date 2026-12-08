@@ -17,6 +17,7 @@
 - [Quick Reference](#quick-reference)
   - [Minimal Configs](#minimal-configs)
   - [CLI Commands](#cli-commands)
+    - [Non-interactive use (CI and coding agents)](#non-interactive-use-ci-and-coding-agents)
   - [Limitations and Constraints](#limitations-and-constraints)
 - [Installation and Configuration](#installation-and-configuration)
   - [Running the Initial Setup / Settings](#running-the-initial-setup--settings)
@@ -212,6 +213,29 @@ Zappa also lets you build hybrid event-driven applications with **free SSL certi
 | `zappa invoke <stage> <func>` | Execute a function remotely |
 | `zappa manage <stage> <cmd>` | Run Django management command |
 | `zappa certify` | Set up SSL certificate for custom domain |
+
+Every command except `manage` accepts `-y/--yes` to auto-confirm prompts (`undeploy`, `certify`).
+
+#### Non-interactive use (CI and coding agents)
+
+Zappa treats a session as non-interactive when any of these is true:
+
+- `ZAPPA_NONINTERACTIVE` is `1`, `true`, or `yes`
+- `CI` is set to anything other than empty, `0`, `false`, or `no`
+- stdin is not a TTY (piped, redirected, or closed)
+
+In a non-interactive session Zappa never waits on stdin:
+
+- A confirmation prompt exits with an error unless you pass `--yes`, e.g. `zappa undeploy production --yes`.
+- `zappa init` exits with an error; generate the settings file with `zappa settings` instead:
+
+```bash
+$ zappa settings --stage dev --config app_function=app.app --config s3_bucket=my-zappa-bucket > zappa_settings.json
+```
+
+- Progress bars are disabled (same as `--disable_progress`) and the PyPI update check is skipped.
+
+`--yes` only auto-confirms; it does not make a session non-interactive.
 
 ### Limitations and Constraints
 
@@ -587,7 +611,7 @@ If you need to remove the API Gateway and Lambda function that you have previous
 
     $ zappa undeploy production
 
-You will be asked for confirmation before it executes.
+You will be asked for confirmation before it executes. Pass `--yes` to skip it (required in [non-interactive sessions](#non-interactive-use-ci-and-coding-agents)).
 
 If you enabled CloudWatch Logs for your API Gateway service and you don't
 want to keep those logs, you can specify the `--remove-logs` argument to purge the logs for your API Gateway and your Lambda function:
