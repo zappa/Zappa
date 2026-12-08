@@ -23,6 +23,7 @@
   - [Alternative: Generating Settings via CLI](#alternative-generating-settings-via-cli)
     - [Nested JSON Configurations](#nested-json-configurations)
 - [Basic Usage](#basic-usage)
+  - [Validating Settings](#validating-settings)
   - [Initial Deployments](#initial-deployments)
   - [Updates](#updates)
     - [Docker Workflows](#docker-workflows)
@@ -200,6 +201,7 @@ Zappa also lets you build hybrid event-driven applications with **free SSL certi
 |---|---|
 | `zappa init` | Interactive setup, generates `zappa_settings.json` |
 | `zappa settings --stage <stage>` | Generate settings via CLI (non-interactive) |
+| `zappa validate <stage>` | Check settings offline, no AWS credentials needed (`--all`, `--json`) |
 | `zappa deploy <stage>` | First deployment to a stage |
 | `zappa update <stage>` | Push code changes without touching API Gateway routes |
 | `zappa undeploy <stage>` | Remove API Gateway and Lambda function |
@@ -385,6 +387,27 @@ $ zappa settings --stage production
 Now, you're ready to deploy!
 
 ## Basic Usage
+
+### Validating Settings
+
+Check your settings before deploying. `validate` runs offline: it needs no AWS credentials and makes no AWS calls.
+
+    $ zappa validate dev
+    [dev] efs_config: efs_config requires vpc_config to be set (Add vpc_config with SubnetIds and SecurityGroupIds.)
+    Settings are invalid: 1 error(s), 0 warning(s).
+
+It resolves `extends`, then reports every problem at once: unknown keys and wrong types, the value rules `deploy`/`update` enforce (for example `efs_config`, `ephemeral_storage`, `num_retained_versions`, `provisioned_concurrency`), and the format of `app_function` / `django_settings` with a check that the module file exists in the project directory (user code is not imported). Use `--all` to check every stage.
+
+For CI and scripts, `--json` prints a single JSON document:
+
+    $ zappa validate dev --json
+    {
+        "valid": false,
+        "errors": [{"stage": "dev", "key": "efs_config", "message": "efs_config requires vpc_config to be set", "hint": "Add vpc_config with SubnetIds and SecurityGroupIds."}],
+        "warnings": []
+    }
+
+The exit code is `0` when there are no errors (warnings are allowed) and `1` when there is any error, including a missing settings file or an undefined stage.
 
 ### Initial Deployments
 
