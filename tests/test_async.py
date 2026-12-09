@@ -53,6 +53,19 @@ class TestZappa(unittest.TestCase):
         # s = SnsAsyncResponse()
         s = SnsAsyncResponse(arn="arn:abc:def", boto_session=boto_session)
 
+    def test_clients_are_created_lazily_and_cached(self):
+        import zappa.asynchronous as asynchronous
+
+        with mock.patch.dict(asynchronous._clients, clear=True), mock.patch("boto3.Session") as session:
+            self.assertEqual(session.call_count, 0)
+            first = asynchronous.LAMBDA_CLIENT
+            self.assertIs(first, asynchronous._get_client("lambda"))
+            session.return_value.client.assert_called_once_with("lambda")
+            asynchronous.DYNAMODB_CLIENT
+            self.assertEqual(session.call_count, 1)  # one session shared by all clients
+        with self.assertRaises(AttributeError):
+            asynchronous.NOT_A_CLIENT
+
     def test_nofails_funcs(self):
         funk = import_and_get_task("tests.test_app.async_me")
         get_func_task_path(funk)

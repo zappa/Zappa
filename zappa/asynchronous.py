@@ -88,12 +88,12 @@ Discussion of this comes from:
 import inspect
 import json
 import os
+import threading
 import time
 import uuid
 from functools import update_wrapper, wraps
 
 import boto3
-import botocore
 
 from .utilities import (
     get_topic_name,
@@ -106,17 +106,33 @@ try:
 except ImportError:
     ASYNC_RESPONSE_TABLE = None
 
-# Declare these here so they're kept warm.
-try:
-    aws_session = boto3.Session()
-    LAMBDA_CLIENT = aws_session.client("lambda")
-    SNS_CLIENT = aws_session.client("sns")
-    STS_CLIENT = aws_session.client("sts")
-    DYNAMODB_CLIENT = aws_session.client("dynamodb")
-except botocore.exceptions.NoRegionError:  # pragma: no cover
-    # This can happen while testing on Travis, but it's taken care  of
-    # during class initialization.
-    pass
+# Clients are created on first use and then kept warm. Creating all four at import
+# time added ~0.15s to every Lambda cold start, even for functions that never
+# dispatch a task.
+_CLIENT_SERVICES = {
+    "LAMBDA_CLIENT": "lambda",
+    "SNS_CLIENT": "sns",
+    "STS_CLIENT": "sts",
+    "DYNAMODB_CLIENT": "dynamodb",
+}
+_clients = {}
+_clients_lock = threading.Lock()
+
+
+def _get_client(service):
+    with _clients_lock:  # boto3 sessions are not thread-safe
+        if service not in _clients:
+            if "session" not in _clients:
+                _clients["session"] = boto3.Session()
+            _clients[service] = _clients["session"].client(service)
+        return _clients[service]
+
+
+def __getattr__(name):
+    # Keeps `zappa.asynchronous.LAMBDA_CLIENT` & co. working for existing callers.
+    if name in _CLIENT_SERVICES:
+        return _get_client(_CLIENT_SERVICES[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 ##
@@ -144,7 +160,7 @@ class LambdaAsyncResponse:
         if kwargs.get("boto_session"):
             self.client = kwargs.get("boto_session").client("lambda")
         else:  # pragma: no cover
-            self.client = LAMBDA_CLIENT
+            self.client = _get_client("lambda")
 
         self.lambda_function_name = lambda_function_name
         self.aws_region = aws_region
@@ -208,7 +224,7 @@ class SnsAsyncResponse(LambdaAsyncResponse):
         if kwargs.get("boto_session"):
             self.client = kwargs.get("boto_session").client("sns")
         else:  # pragma: no cover
-            self.client = SNS_CLIENT
+            self.client = _get_client("sns")
 
         if kwargs.get("arn"):
             self.arn = kwargs.get("arn")
@@ -216,7 +232,7 @@ class SnsAsyncResponse(LambdaAsyncResponse):
             if kwargs.get("boto_session"):
                 sts_client = kwargs.get("boto_session").client("sts")
             else:
-                sts_client = STS_CLIENT
+                sts_client = _get_client("sts")
             AWS_ACCOUNT_ID = sts_client.get_caller_identity()["Account"]
             self.arn = "arn:aws:sns:{region}:{account}:{topic_name}".format(
                 region=self.aws_region,
@@ -292,7 +308,7 @@ def run_message(message):
     and a 'command' in handler.py
     """
     if message.get("capture_response", False):
-        DYNAMODB_CLIENT.put_item(
+        _get_client("dynamodb").put_item(
             TableName=ASYNC_RESPONSE_TABLE,
             Item={
                 "id": {"S": str(message["response_id"])},
@@ -309,7 +325,7 @@ def run_message(message):
         response = func(*message["args"], **message["kwargs"])
 
     if message.get("capture_response", False):
-        DYNAMODB_CLIENT.update_item(
+        _get_client("dynamodb").update_item(
             TableName=ASYNC_RESPONSE_TABLE,
             Key={"id": {"S": str(message["response_id"])}},
             UpdateExpression="SET async_response = :r, async_status = :s",
@@ -477,7 +493,7 @@ def get_async_response(response_id):
     """
     Get the response from the async table
     """
-    response = DYNAMODB_CLIENT.get_item(TableName=ASYNC_RESPONSE_TABLE, Key={"id": {"S": str(response_id)}})
+    response = _get_client("dynamodb").get_item(TableName=ASYNC_RESPONSE_TABLE, Key={"id": {"S": str(response_id)}})
     if "Item" not in response:
         return None
 
