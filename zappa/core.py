@@ -1320,12 +1320,16 @@ class Zappa:
                 Qualifier=version,
                 ProvisionedConcurrentExecutions=provisioned_concurrency,
             )
-            self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
-            self.lambda_client.create_alias(
-                FunctionName=resource_arn,
-                FunctionVersion=version,
-                Name=PROVISIONED_CONCURRENCY_LAMBDA_ALIAS,
-            )
+            try:
+                self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+                self.lambda_client.create_alias(
+                    FunctionName=resource_arn,
+                    FunctionVersion=version,
+                    Name=PROVISIONED_CONCURRENCY_LAMBDA_ALIAS,
+                )
+            except Exception:
+                self._delete_provisioned_concurrency_config_best_effort(function_name, version)
+                raise
 
         if self.tags:
             self.lambda_client.tag_resource(Resource=resource_arn, Tags=self.tags)
@@ -1536,14 +1540,18 @@ class Zappa:
                     Qualifier=version,
                     ProvisionedConcurrentExecutions=provisioned_concurrency,
                 )
-                self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
-                # Migrate the provisioned-concurrency alias to the new
-                # version, creating it first if it doesn't exist yet, then
-                # clean up the old version's provisioned concurrency so
-                # nobody keeps paying for capacity nothing routes to.
-                old_version = self.migrate_lambda_alias(
-                    function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
-                )
+                try:
+                    self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+                    # Migrate the provisioned-concurrency alias to the new
+                    # version, creating it first if it doesn't exist yet, then
+                    # clean up the old version's provisioned concurrency so
+                    # nobody keeps paying for capacity nothing routes to.
+                    old_version = self.migrate_lambda_alias(
+                        function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
+                    )
+                except Exception:
+                    self._delete_provisioned_concurrency_config_best_effort(function_name, version)
+                    raise
                 if old_version is not None and old_version != version:
                     try:
                         self.lambda_client.delete_provisioned_concurrency_config(
@@ -1641,10 +1649,14 @@ class Zappa:
                     Qualifier=version,
                     ProvisionedConcurrentExecutions=provisioned_concurrency,
                 )
-                self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
-                old_version = self.migrate_lambda_alias(
-                    function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
-                )
+                try:
+                    self.wait_until_lambda_function_provisioned_concurrency_is_ready(function_name, version)
+                    old_version = self.migrate_lambda_alias(
+                        function_name, PROVISIONED_CONCURRENCY_LAMBDA_ALIAS, version, create_if_missing=True
+                    )
+                except Exception:
+                    self._delete_provisioned_concurrency_config_best_effort(function_name, version)
+                    raise
                 if old_version is not None and old_version != version:
                     try:
                         self.lambda_client.delete_provisioned_concurrency_config(
@@ -1656,6 +1668,24 @@ class Zappa:
                             raise e
 
         return response["FunctionArn"]
+
+    def _delete_provisioned_concurrency_config_best_effort(self, function_name, version):
+        """
+        Remove the provisioned concurrency config from a version that never
+        became the target of the provisioned-concurrency alias, so a failed
+        deploy/update/rollback doesn't leave capacity configured (and billed)
+        for a version nothing routes to. Errors here are swallowed so they
+        don't mask the original failure.
+        """
+        try:
+            self.lambda_client.delete_provisioned_concurrency_config(
+                FunctionName=function_name,
+                Qualifier=version,
+            )
+        except botocore.exceptions.ClientError as e:
+            logger.warning(
+                "Unable to delete provisioned concurrency config for %s:%s: %s", function_name, version, e
+            )
 
     def wait_until_lambda_function_is_active(self, function_name):
         """
