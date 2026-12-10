@@ -56,6 +56,7 @@
   - [Running Tasks in a VPC](#running-tasks-in-a-vpc)
   - [Responses](#responses)
 - [Advanced Settings](#advanced-settings)
+    - [Settings Schema](#settings-schema)
     - [YAML Settings](#yaml-settings)
 - [Advanced Usage](#advanced-usage)
   - [Keeping The Server Warm](#keeping-the-server-warm)
@@ -1309,6 +1310,24 @@ to change Zappa's behavior. Use these at your own risk!
     }
 }
 ```
+
+#### Settings Schema
+
+Every stage setting is defined in `zappa/settings_schema.py`, which generates [`zappa_settings.schema.json`](zappa_settings.schema.json) (JSON Schema draft 2020-12). Zappa prints a warning for unknown keys and invalid values in the active stage, with a "did you mean" suggestion for likely typos. `python -m zappa.settings_schema` prints the schema of the installed Zappa version.
+
+Editors with JSON Schema support (VS Code, JetBrains IDEs, YAML language servers) use it to validate and autocomplete your settings file. In JSON, add a top-level `"$schema"` key; Zappa ignores top-level keys that start with `$`:
+
+```json
+{
+    "$schema": "https://raw.githubusercontent.com/zappa/Zappa/master/zappa_settings.schema.json",
+    "dev": {
+        "app_function": "your_module.your_app",
+        "s3_bucket": "your-code-bucket"
+    }
+}
+```
+
+In YAML, make the first line the comment `# yaml-language-server: $schema=<schema URL>`.
 
 #### YAML Settings
 

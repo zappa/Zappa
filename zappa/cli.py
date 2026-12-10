@@ -44,6 +44,7 @@ from .core import (
     SNAPSTART_LAMBDA_ALIAS,
     Zappa,
 )
+from .settings_schema import check_stage_settings
 from .utilities import (
     DEFAULT_EFS_MOUNT_POINT,
     check_new_version_available,
@@ -2633,6 +2634,19 @@ class ZappaCLI:
             print(e)
             return
 
+    def warn_settings_problems(self):
+        """
+        Print unknown keys and invalid values of the active stage's settings to stderr.
+        Never fails the command.
+        """
+        for problem in check_stage_settings(self.api_stage, self.stage_config):
+            hint = " ({})".format(problem.hint) if problem.hint else ""
+            click.echo(
+                click.style("Warning!", fg="yellow", bold=True)
+                + " Stage '{}': {}{}".format(problem.stage, problem.message, hint),
+                err=True,
+            )
+
     def load_settings(self, settings_file=None, session=None):
         """
         Load the local zappa_settings file.
@@ -2646,6 +2660,8 @@ class ZappaCLI:
         # Make sure that this stage is our settings
         if self.api_stage not in self.zappa_settings.keys():
             raise ClickException("Please define stage '{0!s}' in your Zappa settings.".format(self.api_stage))
+
+        self.warn_settings_problems()
 
         # We need a working title for this project. Use one if supplied, else cwd dirname.
         if "project_name" in self.stage_config:  # pragma: no cover
@@ -3011,6 +3027,12 @@ class ZappaCLI:
                         self.zappa_settings = json.load(json_file)
                     except ValueError:  # pragma: no cover
                         raise ValueError("Unable to load the Zappa settings JSON. It may be malformed.")
+
+            # Top-level keys starting with "$" (e.g. "$schema" for editors) are not stages.
+            if isinstance(self.zappa_settings, dict):
+                self.zappa_settings = {
+                    stage: config for stage, config in self.zappa_settings.items() if not str(stage).startswith("$")
+                }
         else:
 
             # No settings file exists, try to generate default from environment

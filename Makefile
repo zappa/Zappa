@@ -8,6 +8,7 @@ help:
 	@echo 'make clean: Remove the built files, local caches, mypy and coverage information'
 	@echo 'make requirements: Generate requirements from requirements.in and install them to the current environment'
 	@echo 'make build: Build the source and wheel'
+	@echo 'make settings-schema: Regenerate zappa_settings.schema.json from zappa/settings_schema.py'
 	@echo ''
 	@echo 'Linting'
 	@echo 'make flake: Flake8 checking'
@@ -18,7 +19,7 @@ help:
 	@echo 'Testing'
 	@echo 'make tests: Run all project tests. Additional make targets exist for subsets of the tests. Inspect the Makefile for details'
 
-.PHONY: clean requirements build flake mypy isort black tests
+.PHONY: clean requirements build flake mypy isort black tests settings-schema
 
 clean:
 	find . -name '*.pyc' -exec rm -f {} +
@@ -81,6 +82,12 @@ test-utilities:
 test-asgi:
 	pytest tests/test_asgi.py --cov=zappa --durations=0
 
+test-settings-schema:
+	pytest tests/test_settings_schema.py --cov=zappa --durations=0
+
+settings-schema:
+	python -m zappa.settings_schema > zappa_settings.schema.json
+
 coverage-report:
 	coverage report --include="*/zappa*"
 
@@ -95,6 +102,7 @@ tests:
 		tests/test_core.py \
 		tests/test_utilities.py \
 		tests/test_asgi.py \
+		tests/test_settings_schema.py \
 		--cov=zappa \
 		--cov-report=xml \
 		--durations=0
