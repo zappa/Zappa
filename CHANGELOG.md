@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
 
 ## 0.63.1

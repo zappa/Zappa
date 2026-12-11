@@ -477,7 +477,10 @@ class TestZappa(unittest.TestCase):
         zappa_cli.authorization_type = "NONE"
         zappa_cli.load_settings("test_settings.json", session)
         zappa_cli.zappa.credentials_arn = "arn:aws:iam::12345:role/ZappaLambdaExecution"
-        zappa_cli.deploy()
+        with mock.patch.object(zappa_cli, "update_cognito_triggers", wraps=zappa_cli.update_cognito_triggers) as cognito:
+            zappa_cli.deploy()
+        # deploy attaches the stage's cognito triggers, as update does
+        cognito.assert_called_once_with()
         zappa_cli.update()
         zappa_cli.rollback(1)
         zappa_cli.tail(since=0, filter_pattern="", keep_open=False)
