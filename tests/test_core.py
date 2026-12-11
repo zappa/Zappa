@@ -5862,6 +5862,26 @@ class TestUpdateCognito(unittest.TestCase):
                 AdminCreateUserConfig={},
             )
 
+    def test_update_cognito_logs_failed_responses(self):
+        z = self._make_zappa(
+            {
+                "LambdaConfig": {},
+                "Policies": {"PasswordPolicy": {"MinimumLength": 8}},
+                "AdminCreateUserConfig": {},
+            }
+        )
+        pool_failure = {"ResponseMetadata": {"HTTPStatusCode": 400}, "Error": "pool-boom"}
+        permission_failure = {"ResponseMetadata": {"HTTPStatusCode": 500}, "Error": "permission-boom"}
+        z.cognito_client.update_user_pool.return_value = pool_failure
+
+        with mock.patch.object(z, "create_event_permission", return_value=permission_failure):
+            with self.assertLogs("zappa.core", level="ERROR") as cm:
+                z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp"], "arn:aws:lambda:us-east-1:123456789012:function:f")
+
+        self.assertEqual(len(cm.records), 2)
+        self.assertIn("pool-boom", cm.records[0].getMessage())
+        self.assertIn("permission-boom", cm.records[1].getMessage())
+
 
 if __name__ == "__main__":
     unittest.main()
