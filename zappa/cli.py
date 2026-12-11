@@ -1019,6 +1019,9 @@ class ZappaCLI:
         # Schedule events for this deployment
         self.schedule()
 
+        # Attach the function to any cognito pool, after schedule as in update
+        self.update_cognito_triggers()
+
         endpoint_url = ""
         deployment_string = click.style("Deployment complete", fg="green", bold=True) + "!"
 
