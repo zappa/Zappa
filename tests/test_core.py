@@ -1858,6 +1858,33 @@ class TestZappa(unittest.TestCase):
             )
 
     @mock.patch("zappa.core.requests.get")
+    def test_rollback_removes_new_provisioned_concurrency_when_wait_fails(self, requests_get_mock):
+        """
+        Test that if the provisioned concurrency never becomes ready, the
+        config put on the new version is deleted again (and the error is
+        re-raised) instead of being left orphaned and billed.
+        """
+        z = Zappa()
+        z.credentials_arn = object()
+
+        with mock.patch.object(z, "lambda_client") as mock_client:
+            self._mock_rollback_prerequisites(mock_client, requests_get_mock)
+            mock_client.get_provisioned_concurrency_config.return_value = {
+                "Status": "FAILED",
+                "StatusReason": "Insufficient capacity",
+            }
+
+            with self.assertRaises(RuntimeError):
+                z.rollback_lambda_function_version("test", versions_back=1, provisioned_concurrency=5)
+
+            mock_client.delete_provisioned_concurrency_config.assert_called_once_with(
+                FunctionName="test",
+                Qualifier="5",
+            )
+            for call in mock_client.update_alias.call_args_list:
+                self.assertNotEqual(call.kwargs.get("Name"), PROVISIONED_CONCURRENCY_LAMBDA_ALIAS)
+
+    @mock.patch("zappa.core.requests.get")
     def test_rollback_with_publish_false_skips_alias_migration(self, requests_get_mock):
         """
         Test that rolling back with publish=False doesn't touch any alias,
