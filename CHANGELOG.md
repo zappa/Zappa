@@ -3,6 +3,8 @@
 ## Unreleased
 
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
+* Fix Cognito `TokenGeneration_*` trigger sources being sent as an invalid `TokenGeneration` key; they attach as `PreTokenGeneration` (#1511)
+  - `CustomEmailSender_*` and `CustomSMSSender_*` sources stop `zappa update` with a message naming the source instead of failing in botocore or being dropped.
 
 ## 0.63.1
 

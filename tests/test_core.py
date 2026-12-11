@@ -5863,5 +5863,41 @@ class TestUpdateCognito(unittest.TestCase):
             )
 
 
+class TestUpdateCognitoTriggers(unittest.TestCase):
+    """Tests for ZappaCLI.update_cognito_triggers LambdaConfig keys (#1511)"""
+
+    arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+
+    def _make_cli(self, sources):
+        zappa_cli = ZappaCLI()
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.lambda_name = "my-lambda"
+        zappa_cli.lambda_arn = self.arn
+        zappa_cli.cognito = {
+            "user_pool": "us-east-1_PoolId",
+            "triggers": [{"source": source, "function": "app.handler"} for source in sources],
+        }
+        return zappa_cli
+
+    def test_token_generation_sources_use_pre_token_generation_key(self):
+        zappa_cli = self._make_cli(["TokenGeneration_HostedAuth", "TokenGeneration_RefreshTokens", "PreSignUp_SignUp"])
+
+        zappa_cli.update_cognito_triggers()
+
+        zappa_cli.zappa.update_cognito.assert_called_once_with(
+            "my-lambda", "us-east-1_PoolId", {"PreTokenGeneration", "PreSignUp"}, self.arn
+        )
+
+    def test_custom_sender_sources_are_refused(self):
+        for source in ("CustomEmailSender_SignUp", "CustomSMSSender_ResendCode"):
+            zappa_cli = self._make_cli(["PreSignUp_SignUp", source])
+
+            with self.assertRaises(ClickException) as cm:
+                zappa_cli.update_cognito_triggers()
+
+            self.assertIn(source, cm.exception.message)
+            zappa_cli.zappa.update_cognito.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

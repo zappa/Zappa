@@ -82,6 +82,10 @@ BOTO3_CONFIG_DOCS_URL = "https://boto3.readthedocs.io/en/latest/guide/quickstart
 DEFAULT_APP_FUNCTION = "app.app"
 DEFAULT_EXCLUDES = ["boto3", "dateutil", "botocore", "s3transfer", "concurrent"]
 DEFAULT_NUM_RETAINED_VERSIONS = 5
+# Cognito trigger source prefixes whose LambdaConfig key has a different name.
+COGNITO_LAMBDA_CONFIG_KEYS = {"TokenGeneration": "PreTokenGeneration"}
+# LambdaConfig keys that take a {"LambdaVersion", "LambdaArn"} structure and a KMSKeyID.
+COGNITO_UNSUPPORTED_TRIGGERS = ("CustomEmailSender", "CustomSMSSender")
 
 
 ##
@@ -1535,7 +1539,14 @@ class ZappaCLI:
             triggers = self.cognito.get("triggers", [])
             lambda_configs = set()
             for trigger in triggers:
-                lambda_configs.add(trigger["source"].split("_")[0])
+                prefix = trigger["source"].split("_")[0]
+                if prefix in COGNITO_UNSUPPORTED_TRIGGERS:
+                    raise ClickException(
+                        f"Cognito trigger source {trigger['source']!r} is not supported: "
+                        f"the user pool's {prefix} trigger needs a KMS key, which Zappa does not configure."
+                    )
+                # A trigger source starts with its LambdaConfig key, except TokenGeneration_*.
+                lambda_configs.add(COGNITO_LAMBDA_CONFIG_KEYS.get(prefix, prefix))
             self.zappa.update_cognito(self.lambda_name, user_pool, lambda_configs, self.lambda_arn)
 
     def schedule(self):
