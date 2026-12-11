@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -29,7 +29,14 @@ from click.globals import resolve_color_default
 from packaging import version
 
 from zappa import SUPPORTED_VERSIONS
-from zappa.cli import ZappaCLI, disable_click_colors, shamelessly_promote
+from zappa.cli import (
+    NONINTERACTIVE_ENV_VAR,
+    ZappaCLI,
+    disable_click_colors,
+    get_noninteractive_reason,
+    is_interactive,
+    shamelessly_promote,
+)
 from zappa.core import (
     ALB_LAMBDA_ALIAS,
     ASSUME_POLICY,
@@ -2566,7 +2573,9 @@ class TestZappa(unittest.TestCase):
                 assert settings_filepath.exists() is False
 
                 zappa_cli = ZappaCLI()
-                with mock.patch("zappa.cli.ZappaCLI._get_init_env", return_value="dev"), mock.patch(
+                with mock.patch("zappa.cli.get_noninteractive_reason", return_value=None), mock.patch(
+                    "zappa.cli.ZappaCLI._get_init_env", return_value="dev"
+                ), mock.patch(
                     "zappa.cli.ZappaCLI._get_init_profile",
                     return_value=("default", {"region": "us-west-2"}),
                 ), mock.patch(
@@ -2620,8 +2629,8 @@ class TestZappa(unittest.TestCase):
                 # Mock Django as importable so has_django=True
                 django_mock = mock.MagicMock()
                 with mock.patch.dict("sys.modules", {"django": django_mock}), mock.patch(
-                    "zappa.cli.ZappaCLI._get_init_env", return_value="dev"
-                ), mock.patch(
+                    "zappa.cli.get_noninteractive_reason", return_value=None
+                ), mock.patch("zappa.cli.ZappaCLI._get_init_env", return_value="dev"), mock.patch(
                     "zappa.cli.ZappaCLI._get_init_profile",
                     return_value=("default", {"region": "us-east-1"}),
                 ), mock.patch(
@@ -5861,6 +5870,302 @@ class TestUpdateCognito(unittest.TestCase):
                 Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
                 AdminCreateUserConfig={},
             )
+
+
+@contextmanager
+def cli_session(tty=True, stdin=None, **env):
+    """
+    Run the block with a controlled stdin and with only the given CI / ZAPPA_NONINTERACTIVE values set.
+    """
+    if stdin is None:
+        stdin = mock.MagicMock()
+        stdin.isatty.return_value = tty
+    with mock.patch.dict(os.environ, env), mock.patch.object(sys, "stdin", stdin):
+        for key in ("CI", NONINTERACTIVE_ENV_VAR):
+            if key not in env:
+                os.environ.pop(key, None)
+        yield
+
+
+class TestNonInteractive(unittest.TestCase):
+    """Non-interactive mode, the shared --yes flag, and prompt routing (#1516)"""
+
+    def test_is_interactive_with_tty_and_clean_env(self):
+        with cli_session(tty=True):
+            self.assertTrue(is_interactive())
+            self.assertIsNone(get_noninteractive_reason())
+
+    def test_is_interactive_false_when_stdin_is_not_a_tty(self):
+        with cli_session(tty=False):
+            self.assertFalse(is_interactive())
+            self.assertEqual(get_noninteractive_reason(), "stdin is not a TTY")
+
+    def test_is_interactive_false_when_stdin_is_closed_or_missing(self):
+        closed_stdin = io.StringIO()
+        closed_stdin.close()
+        with cli_session(stdin=closed_stdin):
+            self.assertFalse(is_interactive())
+        with cli_session(), mock.patch.object(sys, "stdin", None):
+            self.assertFalse(is_interactive())
+
+    def test_is_interactive_false_when_zappa_noninteractive_is_truthy(self):
+        for value in ("1", "true", "TRUE", "yes"):
+            with cli_session(tty=True, ZAPPA_NONINTERACTIVE=value):
+                self.assertFalse(is_interactive(), value)
+                self.assertEqual(get_noninteractive_reason(), "ZAPPA_NONINTERACTIVE is set")
+
+    def test_is_interactive_ignores_falsy_zappa_noninteractive(self):
+        for value in ("", "0", "false", "no"):
+            with cli_session(tty=True, ZAPPA_NONINTERACTIVE=value):
+                self.assertTrue(is_interactive(), value)
+
+    def test_is_interactive_false_when_ci_is_set(self):
+        for value in ("true", "1", "yes", "woodpecker"):
+            with cli_session(tty=True, CI=value):
+                self.assertFalse(is_interactive(), value)
+                self.assertEqual(get_noninteractive_reason(), "CI is set")
+
+    def test_is_interactive_ignores_falsy_ci(self):
+        for value in ("", "0", "false", "FALSE", "no"):
+            with cli_session(tty=True, CI=value):
+                self.assertTrue(is_interactive(), value)
+
+    # undeploy
+
+    def _undeploy_cli(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "ttt888"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.use_alb = False
+        zappa_cli.use_apigateway = False
+        return zappa_cli
+
+    def test_undeploy_interactive_prompts_and_proceeds_on_yes(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="y") as mock_input:
+            zappa_cli.undeploy()
+        mock_input.assert_called_once_with("Are you sure you want to undeploy? [y/n] ")
+        zappa_cli.zappa.delete_lambda_function.assert_called_once()
+
+    def test_undeploy_interactive_stops_on_no(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="n"):
+            zappa_cli.undeploy()
+        zappa_cli.zappa.delete_lambda_function.assert_not_called()
+
+    def test_undeploy_yes_skips_prompt_when_non_interactive(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            zappa_cli.undeploy(no_confirm=True)
+        mock_input.assert_not_called()
+        zappa_cli.zappa.delete_lambda_function.assert_called_once()
+
+    def test_undeploy_non_interactive_without_yes_raises(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.undeploy()
+        self.assertEqual(
+            ctx.exception.message,
+            "undeploy needs confirmation: re-run with --yes (non-interactive session detected: stdin is not a TTY)",
+        )
+        mock_input.assert_not_called()
+        zappa_cli.zappa.delete_lambda_function.assert_not_called()
+
+    def test_undeploy_with_closed_stdin_raises_instead_of_eof(self):
+        zappa_cli = self._undeploy_cli()
+        closed_stdin = io.StringIO()
+        closed_stdin.close()
+        with cli_session(stdin=closed_stdin):
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.undeploy()
+        self.assertIn("--yes", ctx.exception.message)
+
+    # certify
+
+    def _certify_cli(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.domain = "test.example.com"
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.zappa.get_lambda_function_versions.return_value = []
+        return zappa_cli
+
+    def test_certify_interactive_prompts_and_proceeds_on_yes(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="y") as mock_input:
+            # Proceeding reaches the deployment check, which fails for an undeployed app.
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=False)
+        mock_input.assert_called_once_with("Are you sure you want to certify? [y/n] ")
+        self.assertIn("isn't deployed yet", ctx.exception.message)
+
+    def test_certify_interactive_stops_on_no(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="n"):
+            zappa_cli.certify(no_confirm=False)
+        zappa_cli.zappa.get_lambda_function_versions.assert_not_called()
+
+    def test_certify_yes_skips_prompt_when_non_interactive(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=True)
+        mock_input.assert_not_called()
+        self.assertIn("isn't deployed yet", ctx.exception.message)
+
+    def test_certify_non_interactive_without_yes_raises(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True, CI="true"), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=False)
+        self.assertEqual(
+            ctx.exception.message,
+            "certify needs confirmation: re-run with --yes (non-interactive session detected: CI is set)",
+        )
+        mock_input.assert_not_called()
+        zappa_cli.zappa.get_lambda_function_versions.assert_not_called()
+
+    # init
+
+    def test_init_non_interactive_raises_with_settings_alternative(self):
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            try:
+                os.chdir(tempdir)
+                zappa_cli = ZappaCLI()
+                with cli_session(tty=True, ZAPPA_NONINTERACTIVE="1"), mock.patch(
+                    "zappa.cli.ZappaCLI._get_init_env"
+                ) as mock_get_env:
+                    with self.assertRaises(ClickException) as ctx:
+                        zappa_cli.init()
+                mock_get_env.assert_not_called()
+                self.assertIn("zappa settings --stage dev --config app_function=app.app", ctx.exception.message)
+                self.assertIn("ZAPPA_NONINTERACTIVE is set", ctx.exception.message)
+                self.assertFalse(Path("zappa_settings.json").exists())
+            finally:
+                os.chdir(current_dir)
+
+    def test_handle_init_non_interactive_exits_with_click_error(self):
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            try:
+                os.chdir(tempdir)
+                zappa_cli = ZappaCLI()
+                with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+                    with self.assertRaises(SystemExit) as ctx:
+                        zappa_cli.handle(["init", "--yes"])
+                self.assertEqual(ctx.exception.code, 1)
+                mock_input.assert_not_called()
+            finally:
+                os.chdir(current_dir)
+
+    def test_init_prompts_non_interactive_raise_with_settings_alternative(self):
+        zappa_cli = ZappaCLI()
+        prompt_calls = [
+            zappa_cli._get_init_env,
+            partial(zappa_cli._get_init_profile, "default", {"default": {}, "other": {}}, ["default", "other"]),
+            partial(zappa_cli._get_init_bucket, "zappa-default"),
+            partial(zappa_cli._get_init_django_settings, ["proj.settings"]),
+            partial(zappa_cli._get_init_django_settings, []),
+            partial(zappa_cli._get_init_app_function, ["app.app"]),
+            partial(zappa_cli._get_init_app_function, []),
+            zappa_cli._get_init_global_settings,
+            zappa_cli._get_init_confirm,
+        ]
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            for prompt_call in prompt_calls:
+                with self.assertRaises(ClickException) as ctx:
+                    prompt_call()
+                self.assertIn("zappa settings --stage", ctx.exception.message)
+        mock_input.assert_not_called()
+
+    def test_init_prompts_interactive_keep_prompt_text(self):
+        zappa_cli = ZappaCLI()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="") as mock_input:
+            self.assertEqual(zappa_cli._get_init_env(), "dev")
+            mock_input.assert_called_with("What do you want to call this environment (default 'dev'): ")
+            self.assertEqual(zappa_cli._get_init_bucket("zappa-default"), "zappa-default")
+            mock_input.assert_called_with("What do you want to call your bucket? (default 'zappa-default'): ")
+            self.assertEqual(zappa_cli._get_init_app_function(["app.app"]), "app.app")
+            mock_input.assert_called_with("Where is your app's function? (default 'app.app'): ")
+            self.assertEqual(zappa_cli._get_init_confirm(), "yes")
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="p"):
+            self.assertEqual(zappa_cli._get_init_global_settings(), ("p", True))
+
+    def test_init_confirm_yes_skips_prompt(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.vargs = {"yes": True}
+        with cli_session(tty=True), mock.patch("builtins.input") as mock_input:
+            self.assertEqual(zappa_cli._get_init_confirm(), "yes")
+        mock_input.assert_not_called()
+
+    # argument parsing and handle()
+
+    def _handle_without_settings(self, argv, tty=False):
+        """
+        Run handle() with settings loading and dispatch mocked out.
+        """
+        zappa_cli = ZappaCLI()
+
+        def load_settings_file(*_args, **_kwargs):
+            zappa_cli.zappa_settings = {"dev": {}}
+
+        with cli_session(tty=tty), mock.patch.object(
+            zappa_cli, "load_settings_file", side_effect=load_settings_file
+        ), mock.patch.object(zappa_cli, "dispatch_command") as mock_dispatch, mock.patch.object(
+            zappa_cli, "check_for_update"
+        ) as mock_check_for_update:
+            zappa_cli.handle(argv)
+        return zappa_cli, mock_dispatch, mock_check_for_update
+
+    def test_yes_is_accepted_by_stage_commands(self):
+        for command in ("deploy", "update", "undeploy", "certify", "status", "rollback", "tail", "package"):
+            for flag in ("--yes", "-y"):
+                zappa_cli, mock_dispatch, _ = self._handle_without_settings([command, "dev", flag])
+                self.assertTrue(zappa_cli.vargs["yes"], command)
+                mock_dispatch.assert_called_once_with(command, "dev")
+
+    def test_yes_defaults_to_false(self):
+        zappa_cli, _, _ = self._handle_without_settings(["deploy", "dev"])
+        self.assertFalse(zappa_cli.vargs["yes"])
+
+    def test_non_interactive_skips_update_check_and_disables_progress(self):
+        zappa_cli, _, mock_check_for_update = self._handle_without_settings(["deploy", "dev"], tty=False)
+        mock_check_for_update.assert_not_called()
+        self.assertTrue(zappa_cli.disable_progress)
+
+    def test_interactive_runs_update_check_and_keeps_progress(self):
+        zappa_cli, _, mock_check_for_update = self._handle_without_settings(["deploy", "dev"], tty=True)
+        mock_check_for_update.assert_called_once()
+        self.assertFalse(zappa_cli.disable_progress)
+
+    def test_dispatch_passes_yes_to_undeploy_and_certify(self):
+        for argv, method, expected in (
+            (["undeploy", "dev", "--yes"], "undeploy", {"no_confirm": True, "remove_logs": False}),
+            (["undeploy", "dev"], "undeploy", {"no_confirm": False, "remove_logs": False}),
+            (["certify", "dev", "-y"], "certify", {"no_confirm": True, "manual": False}),
+            (["certify", "dev"], "certify", {"no_confirm": False, "manual": False}),
+        ):
+            zappa_cli = ZappaCLI()
+
+            def load_settings_file(*_args, **_kwargs):
+                zappa_cli.zappa_settings = {"dev": {}}
+
+            with cli_session(tty=False), mock.patch.object(
+                zappa_cli, "load_settings_file", side_effect=load_settings_file
+            ), mock.patch.object(zappa_cli, "load_settings"), mock.patch.object(zappa_cli, "callback"), mock.patch.object(
+                zappa_cli, method
+            ) as mock_method:
+                zappa_cli.handle(argv)
+            mock_method.assert_called_once_with(**expected)
+
+    def test_zappa_noninteractive_is_not_a_stage_setting(self):
+        zappa_cli = ZappaCLI()
+        with mock.patch.dict(os.environ, {NONINTERACTIVE_ENV_VAR: "1", "ZAPPA_MEMORY_SIZE": "512"}):
+            config = zappa_cli._get_config_from_environment_and_args()
+        self.assertEqual(config["memory_size"], 512)
+        self.assertNotIn("noninteractive", config)
 
 
 if __name__ == "__main__":
