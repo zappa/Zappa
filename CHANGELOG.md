@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Package metadata: licence classifier is MIT, matching `LICENSE`; add `project_urls` and `keywords` (part of #1525)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
 
 ## 0.63.1
