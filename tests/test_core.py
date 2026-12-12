@@ -5698,10 +5698,39 @@ class TestUpdateCognito(unittest.TestCase):
 
         z.cognito_client.update_user_pool.assert_called_once_with(
             UserPoolId="us-east-1_PoolId",
+            PoolName="my-pool",
             LambdaConfig={"PreSignUp": new_arn},
             Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
             AdminCreateUserConfig={},
             **kept,
+        )
+
+    def test_update_cognito_skips_pool_name_when_botocore_model_lacks_it(self):
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        z = self._make_zappa(
+            {
+                "Id": "us-east-1_PoolId",
+                "Name": "my-pool",
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+            }
+        )
+        old_members = {
+            k: v
+            for k, v in z.cognito_client.meta.service_model.operation_model("UpdateUserPool").input_shape.members.items()
+            if k != "PoolName"
+        }
+        old_model = mock.MagicMock()
+        old_model.operation_model.return_value.input_shape.members = old_members
+        z.cognito_client.meta.service_model = old_model
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={"PreSignUp": new_arn},
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
         )
 
 

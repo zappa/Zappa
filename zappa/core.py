@@ -2922,6 +2922,8 @@ class Zappa:
             if key == "LambdaConfig":
                 description_kwargs[key] = {**value, **LambdaConfig}
                 logger.debug("LambdaConfig: %s", description_kwargs[key])
+            elif key == "Name" and "PoolName" in updatable:
+                description_kwargs["PoolName"] = value
             elif key in updatable and key != "UserPoolId":
                 description_kwargs[key] = value
         if "LambdaConfig" not in description_kwargs:
