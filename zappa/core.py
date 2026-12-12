@@ -2982,28 +2982,18 @@ class Zappa:
         for config in lambda_configs:
             LambdaConfig[config] = lambda_arn
         description = self.cognito_client.describe_user_pool(UserPoolId=user_pool)
+        # UpdateUserPool resets every attribute that is left out of the request,
+        # so send back everything it accepts, not just a fixed subset (#1496).
+        updatable = self.cognito_client.meta.service_model.operation_model("UpdateUserPool").input_shape.members
         description_kwargs = {}
         for key, value in description["UserPool"].items():
-            if key in (
-                "UserPoolId",
-                "Policies",
-                "AutoVerifiedAttributes",
-                "SmsVerificationMessage",
-                "EmailVerificationMessage",
-                "EmailVerificationSubject",
-                "VerificationMessageTemplate",
-                "SmsAuthenticationMessage",
-                "MfaConfiguration",
-                "DeviceConfiguration",
-                "EmailConfiguration",
-                "SmsConfiguration",
-                "UserPoolTags",
-                "AdminCreateUserConfig",
-            ):
-                description_kwargs[key] = value
-            elif key == "LambdaConfig":
+            if key == "LambdaConfig":
                 description_kwargs[key] = {**value, **LambdaConfig}
                 logger.debug("LambdaConfig: %s", description_kwargs[key])
+            elif key == "Name" and "PoolName" in updatable:
+                description_kwargs["PoolName"] = value
+            elif key in updatable and key != "UserPoolId":
+                description_kwargs[key] = value
         if "LambdaConfig" not in description_kwargs:
             description_kwargs["LambdaConfig"] = LambdaConfig
         if "TemporaryPasswordValidityDays" in description_kwargs["Policies"]["PasswordPolicy"]:
