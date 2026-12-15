@@ -1,0 +1,16 @@
+{
+    "status_code": 204,
+    "data": {
+        "ResponseMetadata": {
+            "RequestId": "ae8a5d0c-d365-11e7-ba13-8135763ed363",
+            "HTTPStatusCode": 204,
+            "HTTPHeaders": {
+                "date": "Mon, 27 Nov 2017 11:25:33 GMT",
+                "content-type": "application/json",
+                "connection": "keep-alive",
+                "x-amzn-requestid": "ae8a5d0c-d365-11e7-ba13-8135763ed363"
+            },
+            "RetryAttempts": 0
+        }
+    }
+}
