@@ -23,6 +23,7 @@
   - [Alternative: Generating Settings via CLI](#alternative-generating-settings-via-cli)
     - [Nested JSON Configurations](#nested-json-configurations)
 - [Basic Usage](#basic-usage)
+  - [Validating Settings](#validating-settings)
   - [Initial Deployments](#initial-deployments)
   - [Updates](#updates)
     - [Docker Workflows](#docker-workflows)
@@ -56,6 +57,7 @@
   - [Running Tasks in a VPC](#running-tasks-in-a-vpc)
   - [Responses](#responses)
 - [Advanced Settings](#advanced-settings)
+    - [Settings Schema](#settings-schema)
     - [YAML Settings](#yaml-settings)
 - [Advanced Usage](#advanced-usage)
   - [Keeping The Server Warm](#keeping-the-server-warm)
@@ -199,6 +201,7 @@ Zappa also lets you build hybrid event-driven applications with **free SSL certi
 |---|---|
 | `zappa init` | Interactive setup, generates `zappa_settings.json` |
 | `zappa settings --stage <stage>` | Generate settings via CLI (non-interactive) |
+| `zappa validate <stage>` | Check settings offline, no AWS credentials needed (`--all`, `--json`) |
 | `zappa deploy <stage>` | First deployment to a stage |
 | `zappa update <stage>` | Push code changes without touching API Gateway routes |
 | `zappa undeploy <stage>` | Remove API Gateway and Lambda function |
@@ -384,6 +387,27 @@ $ zappa settings --stage production
 Now, you're ready to deploy!
 
 ## Basic Usage
+
+### Validating Settings
+
+Check your settings before deploying. `validate` runs offline: it needs no AWS credentials and makes no AWS calls.
+
+    $ zappa validate dev
+    [dev] efs_config: efs_config requires vpc_config to be set (Add vpc_config with SubnetIds and SecurityGroupIds.)
+    Settings are invalid: 1 error(s), 0 warning(s).
+
+It resolves `extends`, then reports every problem at once: unknown keys and wrong types, the value rules `deploy`/`update` enforce (for example `efs_config`, `ephemeral_storage`, `num_retained_versions`, `provisioned_concurrency`), and the format of `app_function` / `django_settings` with a check that the module file exists in the project directory (user code is not imported). Use `--all` to check every stage.
+
+For CI and scripts, `--json` prints a single JSON document:
+
+    $ zappa validate dev --json
+    {
+        "valid": false,
+        "errors": [{"stage": "dev", "key": "efs_config", "message": "efs_config requires vpc_config to be set", "hint": "Add vpc_config with SubnetIds and SecurityGroupIds."}],
+        "warnings": []
+    }
+
+The exit code is `0` when there are no errors (warnings are allowed) and `1` when there is any error, including a missing settings file or an undefined stage.
 
 ### Initial Deployments
 
@@ -1276,7 +1300,7 @@ to change Zappa's behavior. Use these at your own risk!
         "memory_size": 512, // Lambda function memory in MB. Default 512.
         "ephemeral_storage": { "Size": 512 }, // Lambda function ephemeral_storage size in MB, Default 512, Max 10240
         "efs_config": [{ "Arn": "arn:aws:elasticfilesystem:...:access-point/fsap-...", "LocalMountPath": "/mnt/data" }], // Optional EFS configuration. See EFS section for details.
-        "num_retained_versions":5, // Number of published Lambda versions to retain. Default 5. Older versions are deleted on `zappa update` to bound code-storage and (when SnapStart is enabled) snapshot-cache cost. Set to `null` to keep all versions. Must be `null` or at least 2 when `snap_start` or `provisioned_concurrency` is enabled, otherwise pruning could try to delete the version Zappa's managed alias still points to.
+        "num_retained_versions":5, // Number of published Lambda versions to retain. Default 5. Older versions are deleted on `zappa update` to bound code-storage and (when SnapStart is enabled) snapshot-cache cost. Set to `null` to keep all versions. Must be `null` or at least 2 when `snap_start` or `provisioned_concurrency` is enabled, otherwise pruning could try to delete the version Zappa's managed alias still points to. With `slim_handler`, each deploy uploads its own project archive (`<lambda_name>-<timestamp>.tar.gz`) and this also sets how many of those archives stay on S3; `null` keeps all of them forever. `zappa package` still points the handler at `<stage>_<project>_current_project.tar.gz`.
         "payload_compression": true, // Whether or not to enable API gateway payload compression (default: true)
         "payload_minimum_compression_size": 0, // The threshold size (in bytes) below which payload compression will not be applied (default: 0)
         "prebuild_script": "your_module.your_function", // Function to execute before uploading code
@@ -1309,6 +1333,24 @@ to change Zappa's behavior. Use these at your own risk!
     }
 }
 ```
+
+#### Settings Schema
+
+Every stage setting is defined in `zappa/settings_schema.py`, which generates [`zappa_settings.schema.json`](zappa_settings.schema.json) (JSON Schema draft 2020-12). Zappa prints a warning for unknown keys and invalid values in the active stage, with a "did you mean" suggestion for likely typos. `python -m zappa.settings_schema` prints the schema of the installed Zappa version.
+
+Editors with JSON Schema support (VS Code, JetBrains IDEs, YAML language servers) use it to validate and autocomplete your settings file. In JSON, add a top-level `"$schema"` key; Zappa ignores top-level keys that start with `$`:
+
+```json
+{
+    "$schema": "https://raw.githubusercontent.com/zappa/Zappa/master/zappa_settings.schema.json",
+    "dev": {
+        "app_function": "your_module.your_app",
+        "s3_bucket": "your-code-bucket"
+    }
+}
+```
+
+In YAML, make the first line the comment `# yaml-language-server: $schema=<schema URL>`.
 
 #### YAML Settings
 

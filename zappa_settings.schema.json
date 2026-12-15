@@ -1,0 +1,858 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/zappa/Zappa/master/zappa_settings.schema.json",
+  "title": "Zappa settings",
+  "description": "Zappa settings file (zappa_settings.json/.yml/.yaml/.toml). Top-level keys are stage names.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema used by editors. Ignored by Zappa."
+    }
+  },
+  "additionalProperties": {
+    "$ref": "#/$defs/stage"
+  },
+  "$defs": {
+    "stage": {
+      "type": "object",
+      "description": "Settings for one stage.",
+      "properties": {
+        "additional_text_mimetypes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "Additional MIME types handled as text when binary_support is true.",
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "alb_enabled": {
+          "type": "boolean",
+          "description": "Provision Application Load Balancer resources. Requires alb_vpc_config.",
+          "default": false
+        },
+        "alb_vpc_config": {
+          "type": "object",
+          "description": "VPC configuration for the Application Load Balancer.",
+          "default": {},
+          "properties": {
+            "CertificateArn": {
+              "type": "string",
+              "description": "ACM certificate ARN for the ALB."
+            },
+            "SubnetIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "SecurityGroupIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ID of an existing API Gateway API key. Applies when api_key_required is true.",
+          "default": null
+        },
+        "api_key_required": {
+          "type": "boolean",
+          "description": "Secure API Gateway endpoints with the x-api-key header.",
+          "default": false
+        },
+        "apigateway_description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Description shown in the API Gateway console.",
+          "default": null
+        },
+        "apigateway_enabled": {
+          "type": "boolean",
+          "description": "Create an API Gateway resource.",
+          "default": true
+        },
+        "apigateway_lambda_qualifier": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lambda version or alias used by API Gateway integrations. Null uses the unqualified ARN, or Zappa's managed alias with snap_start or provisioned_concurrency.",
+          "default": null
+        },
+        "apigateway_policy": {
+          "type": "string",
+          "description": "Path to an API Gateway resource policy JSON file."
+        },
+        "apigateway_version": {
+          "type": "string",
+          "description": "API Gateway version to use.",
+          "default": "v1",
+          "enum": [
+            "v1",
+            "v2"
+          ]
+        },
+        "app_function": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Modular path to the WSGI/ASGI application, e.g. 'my_module.app'.",
+          "default": null
+        },
+        "app_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Force the application type. When omitted, Zappa auto-detects ASGI callables and otherwise uses WSGI.",
+          "default": null,
+          "enum": [
+            "asgi",
+            "wsgi",
+            null
+          ]
+        },
+        "architecture": {
+          "type": "string",
+          "description": "Lambda instruction set architecture. Use arm64 for Graviton.",
+          "default": "x86_64",
+          "enum": [
+            "x86_64",
+            "arm64"
+          ]
+        },
+        "assume_policy": {
+          "type": "string",
+          "description": "Path to an IAM assume-role policy JSON file."
+        },
+        "async_resources": {
+          "type": "boolean",
+          "description": "Create the SNS topic and DynamoDB table used for async tasks.",
+          "default": true
+        },
+        "async_response_table": {
+          "type": "string",
+          "description": "DynamoDB table name for captured async task responses."
+        },
+        "async_response_table_read_capacity": {
+          "type": "integer",
+          "description": "Read capacity of the async response DynamoDB table.",
+          "default": 1
+        },
+        "async_response_table_write_capacity": {
+          "type": "integer",
+          "description": "Write capacity of the async response DynamoDB table.",
+          "default": 1
+        },
+        "async_source": {
+          "type": "string",
+          "description": "Source of async tasks.",
+          "default": "lambda",
+          "enum": [
+            "lambda",
+            "sns"
+          ]
+        },
+        "attach_policy": {
+          "type": "string",
+          "description": "Path to an IAM policy JSON file attached to the execution role."
+        },
+        "authorizer": {
+          "type": "object",
+          "description": "API Gateway Lambda authorizer configuration.",
+          "default": {},
+          "properties": {
+            "function": {
+              "type": "string",
+              "description": "Local function that validates the token."
+            },
+            "arn": {
+              "type": "string",
+              "description": "Existing Lambda function that validates the token."
+            },
+            "type": {
+              "type": "string",
+              "description": "Authorizer type, e.g. TOKEN or COGNITO_USER_POOLS."
+            },
+            "name": {
+              "type": "string"
+            },
+            "result_ttl": {
+              "type": "integer",
+              "description": "Authorizer result cache TTL in seconds."
+            },
+            "token_header": {
+              "type": "string",
+              "description": "Header containing the token."
+            },
+            "validation_expression": {
+              "type": "string",
+              "description": "Regular expression for the token."
+            },
+            "provider_arns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "aws_endpoint_urls": {
+          "type": "object",
+          "description": "Map of AWS service name to endpoint URL, e.g. for localstack.",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "aws_environment_variables": {
+          "type": "object",
+          "description": "Environment variables set natively on the Lambda function and synced on update.",
+          "default": {}
+        },
+        "aws_kms_key_arn": {
+          "type": "string",
+          "description": "AWS KMS key ARN used to encrypt environment variables.",
+          "default": ""
+        },
+        "aws_region": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "AWS region. Uses the profile or environment region when unset.",
+          "default": null
+        },
+        "base_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Base path mapping for the API Gateway custom domain.",
+          "default": null
+        },
+        "binary_support": {
+          "type": "boolean",
+          "description": "Enable MIME-type based response encoding through API Gateway.",
+          "default": true
+        },
+        "bot_events": {
+          "type": "array",
+          "description": "Lex bot intent events mapped to functions.",
+          "default": [],
+          "items": {
+            "type": "object"
+          }
+        },
+        "cache_cluster_enabled": {
+          "type": "boolean",
+          "description": "Use an API Gateway cache cluster.",
+          "default": false
+        },
+        "cache_cluster_encrypted": {
+          "type": "boolean",
+          "description": "Encrypt API Gateway cache cluster data.",
+          "default": false
+        },
+        "cache_cluster_size": {
+          "type": "number",
+          "description": "API Gateway cache cluster size in GB.",
+          "default": 0.5
+        },
+        "cache_cluster_ttl": {
+          "type": "integer",
+          "description": "API Gateway cache cluster time-to-live in seconds.",
+          "default": 300
+        },
+        "callbacks": {
+          "type": "object",
+          "description": "Functions called during local deploy/update.",
+          "default": {},
+          "properties": {
+            "settings": {
+              "type": "string",
+              "description": "Called after loading the settings."
+            },
+            "zip": {
+              "type": "string",
+              "description": "Called after creating the package."
+            },
+            "post": {
+              "type": "string",
+              "description": "Called after the command has executed."
+            }
+          }
+        },
+        "certificate": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "SSL certificate file used to certify a custom domain manually.",
+          "default": null
+        },
+        "certificate_arn": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ACM certificate ARN for the custom domain.",
+          "default": null
+        },
+        "certificate_chain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "SSL certificate chain file used to certify a custom domain manually.",
+          "default": null
+        },
+        "certificate_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "SSL key file used to certify a custom domain manually.",
+          "default": null
+        },
+        "cloudwatch_data_trace": {
+          "type": "boolean",
+          "description": "Log all data about received API Gateway events.",
+          "default": false
+        },
+        "cloudwatch_log_level": {
+          "type": "string",
+          "description": "API Gateway CloudWatch logging level.",
+          "default": "OFF",
+          "enum": [
+            "OFF",
+            "INFO",
+            "ERROR"
+          ]
+        },
+        "cloudwatch_metrics_enabled": {
+          "type": "boolean",
+          "description": "Enable additional API Gateway CloudWatch metrics.",
+          "default": false
+        },
+        "cognito": {
+          "type": "object",
+          "description": "Cognito user pool event triggers.",
+          "properties": {
+            "user_pool": {
+              "type": "string",
+              "description": "Cognito user pool ID."
+            },
+            "triggers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "string"
+                  },
+                  "function": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "context_header_mappings": {
+          "type": "object",
+          "description": "Map of HTTP header name to API Gateway context variable.",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "cors": {
+          "type": [
+            "boolean",
+            "object"
+          ],
+          "description": "Enable CORS on API Gateway. An object may set allowed_headers, allowed_methods and allowed_origin.",
+          "default": false
+        },
+        "dead_letter_arn": {
+          "type": "string",
+          "description": "SNS topic or SQS queue ARN for failed async invocations.",
+          "default": ""
+        },
+        "debug": {
+          "type": "boolean",
+          "description": "Return Zappa configuration error tracebacks in 500 responses.",
+          "default": true
+        },
+        "delete_local_zip": {
+          "type": "boolean",
+          "description": "Delete the local zip archive after code updates.",
+          "default": true
+        },
+        "delete_s3_zip": {
+          "type": "boolean",
+          "description": "Delete the uploaded S3 zip archive after code updates.",
+          "default": true
+        },
+        "delete_zip": {
+          "type": "boolean",
+          "description": "Deprecated alias of delete_local_zip.",
+          "deprecated": true
+        },
+        "django_settings": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Modular path to the Django settings module. For Django projects only.",
+          "default": null
+        },
+        "domain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Custom domain name for the deployment.",
+          "default": null
+        },
+        "efs_config": {
+          "type": [
+            "boolean",
+            "object",
+            "array",
+            "null"
+          ],
+          "description": "EFS mount configuration. true mounts the default path; an object or list of objects sets Arn and LocalMountPath. Requires vpc_config.",
+          "default": null
+        },
+        "endpoint_configuration": {
+          "type": "array",
+          "description": "API Gateway endpoint types.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "EDGE",
+              "REGIONAL",
+              "PRIVATE"
+            ]
+          }
+        },
+        "environment_variables": {
+          "type": "object",
+          "description": "Environment variables written into the deployed package. String values only.",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "ephemeral_storage": {
+          "type": "object",
+          "description": "Lambda /tmp storage size in MB.",
+          "default": {
+            "Size": 512
+          },
+          "properties": {
+            "Size": {
+              "type": "integer",
+              "minimum": 512,
+              "maximum": 10240
+            }
+          },
+          "required": [
+            "Size"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "description": "Scheduled and AWS event source triggers.",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "function": {
+                "type": "string",
+                "description": "The function to execute."
+              },
+              "expression": {
+                "type": "string",
+                "description": "Schedule in rate() or cron() format."
+              },
+              "event_source": {
+                "type": "object",
+                "description": "AWS event source, e.g. arn and events."
+              }
+            }
+          }
+        },
+        "exception_handler": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Function invoked when the app raises an unhandled exception.",
+          "default": null
+        },
+        "exclude": {
+          "type": "array",
+          "description": "Filename patterns (fnmatch) to exclude from the archive.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_glob": {
+          "type": "array",
+          "description": "Glob patterns to exclude from the archive.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "extends": {
+          "type": "string",
+          "description": "Name of another stage whose settings this stage extends."
+        },
+        "extra_permissions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "Extra IAM policy statements attached to the execution role.",
+          "default": null,
+          "items": {
+            "type": "object"
+          }
+        },
+        "function_url_cloudfront_config": {
+          "type": "object",
+          "description": "CloudFront distribution configuration used with function_url_domains.",
+          "default": {}
+        },
+        "function_url_config": {
+          "type": "object",
+          "description": "Lambda function URL authorizer and CORS configuration.",
+          "default": {},
+          "properties": {
+            "authorizer": {
+              "type": "string",
+              "enum": [
+                "NONE",
+                "AWS_IAM"
+              ]
+            },
+            "cors": {
+              "type": [
+                "object",
+                "boolean"
+              ]
+            }
+          }
+        },
+        "function_url_domains": {
+          "type": "array",
+          "description": "Custom domains served through CloudFront for the function URL.",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "function_url_enabled": {
+          "type": "boolean",
+          "description": "Enable a Lambda function URL.",
+          "default": false
+        },
+        "iam_authorization": {
+          "type": "boolean",
+          "description": "Require IAM (SigV4) request signing. Overrides authorizer.",
+          "default": false
+        },
+        "include": {
+          "type": "array",
+          "description": "Libraries added to PYTHONPATH at handler init (slim_handler).",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "keep_warm": {
+          "type": "boolean",
+          "description": "Create a CloudWatch event that keeps the function warm.",
+          "default": true
+        },
+        "keep_warm_expression": {
+          "type": "string",
+          "description": "Keep-warm schedule in rate() or cron() format.",
+          "default": "rate(4 minutes)"
+        },
+        "lambda_concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Reserved concurrency for the function.",
+          "default": null
+        },
+        "lambda_description": {
+          "type": "string",
+          "description": "Lambda function description.",
+          "default": "Zappa Deployment"
+        },
+        "lambda_handler": {
+          "type": "string",
+          "description": "Lambda handler path.",
+          "default": "handler.lambda_handler"
+        },
+        "layers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "Lambda layer ARNs.",
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "lets_encrypt_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Let's Encrypt account key path (S3 or local).",
+          "default": null
+        },
+        "log_level": {
+          "type": "string",
+          "description": "Zappa log level.",
+          "default": "DEBUG",
+          "enum": [
+            "CRITICAL",
+            "FATAL",
+            "ERROR",
+            "WARNING",
+            "WARN",
+            "INFO",
+            "DEBUG",
+            "NOTSET"
+          ]
+        },
+        "manage_roles": {
+          "type": "boolean",
+          "description": "Let Zappa create and manage the IAM execution role and policies.",
+          "default": true
+        },
+        "memory_size": {
+          "type": "integer",
+          "description": "Lambda memory in MB.",
+          "default": 512
+        },
+        "num_retained_versions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Published Lambda versions to retain. Null keeps all versions.",
+          "default": 5,
+          "minimum": 1
+        },
+        "payload_compression": {
+          "type": "boolean",
+          "description": "Enable API Gateway payload compression.",
+          "default": true
+        },
+        "payload_minimum_compression_size": {
+          "type": "integer",
+          "description": "Payload size in bytes below which compression is not applied.",
+          "default": 0
+        },
+        "prebuild_script": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Function executed before the package is built.",
+          "default": null
+        },
+        "profile_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "AWS credentials profile name.",
+          "default": null
+        },
+        "project_name": {
+          "type": "string",
+          "description": "Project name used in AWS resource names. Defaults to the slugified working directory name."
+        },
+        "provisioned_concurrency": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Pre-initialized execution environments. Cannot be combined with snap_start.",
+          "default": null,
+          "minimum": 1
+        },
+        "remote_env": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "S3 URL of a flat JSON object loaded as environment variables.",
+          "default": null
+        },
+        "remote_env_bucket": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Deprecated. Use remote_env.",
+          "default": null,
+          "deprecated": true
+        },
+        "remote_env_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Deprecated. Use remote_env.",
+          "default": null,
+          "deprecated": true
+        },
+        "role_arn": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ARN of an existing execution role. Overrides role_name.",
+          "default": null
+        },
+        "role_name": {
+          "type": "string",
+          "description": "Name of the execution role. Defaults to <project_name>-<stage>-ZappaLambdaExecutionRole."
+        },
+        "route53_enabled": {
+          "type": "boolean",
+          "description": "Update Route53 hosted zones when certifying a custom domain.",
+          "default": true
+        },
+        "runtime": {
+          "type": "string",
+          "description": "Lambda Python runtime, e.g. python3.12. Defaults to the local Python version."
+        },
+        "s3_bucket": {
+          "type": "string",
+          "description": "S3 bucket for deployment packages. Defaults to a generated name."
+        },
+        "settings_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Server-side settings file location.",
+          "default": null
+        },
+        "slim_handler": {
+          "type": "boolean",
+          "description": "Upload a small handler and load the project from S3 at runtime. For projects over 50 MB.",
+          "default": false
+        },
+        "snap_start": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Lambda SnapStart. Cannot be combined with provisioned_concurrency.",
+          "default": "None",
+          "enum": [
+            "PublishedVersions",
+            "None",
+            null
+          ]
+        },
+        "tags": {
+          "type": "object",
+          "description": "Tags attached to AWS resources.",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "description": "Lambda timeout in seconds (max 900).",
+          "default": 30
+        },
+        "touch": {
+          "type": "boolean",
+          "description": "GET the deployed URL after deploy/update.",
+          "default": true
+        },
+        "touch_path": {
+          "type": "string",
+          "description": "Path requested by touch.",
+          "default": "/"
+        },
+        "use_apigateway": {
+          "type": "boolean",
+          "description": "Deprecated. Use apigateway_enabled.",
+          "default": true,
+          "deprecated": true
+        },
+        "use_precompiled_packages": {
+          "type": "boolean",
+          "description": "Use C-extension packages pre-compiled for AWS Lambda when available.",
+          "default": true
+        },
+        "vpc_config": {
+          "type": "object",
+          "description": "Lambda VPC configuration.",
+          "default": {},
+          "properties": {
+            "SubnetIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "SecurityGroupIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "websocket_handler_module": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Dotted module path of WebSocket handlers. Auto-detected when omitted.",
+          "default": null
+        },
+        "xray_tracing": {
+          "type": "boolean",
+          "description": "Enable AWS X-Ray tracing.",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

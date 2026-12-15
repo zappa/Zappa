@@ -2,9 +2,7 @@
 
 ## Unreleased
 
-* Fix `zappa update` adding another `cognito-idp.amazonaws.com` statement to the Lambda resource policy on every run for stages with a `cognito` setting (#1495)
-  - The statement id is now `cognito-<user_pool>`, so a repeated update finds the statement in place.
-  - Statements for the same user pool under other ids, left by earlier updates, are removed on the next `zappa update`.
+* Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
 
 ## 0.63.1
 
