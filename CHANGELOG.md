@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
