@@ -5743,7 +5743,8 @@ class TestNonInteractive(unittest.TestCase):
     def _undeploy_cli(self):
         zappa_cli = ZappaCLI()
         zappa_cli.api_stage = "ttt888"
-        zappa_cli.load_settings("test_settings.json")
+        with mock.patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-east-1"}):
+            zappa_cli.load_settings("test_settings.json")
         zappa_cli.zappa = mock.MagicMock()
         zappa_cli.use_alb = False
         zappa_cli.use_apigateway = False
