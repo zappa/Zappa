@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Package metadata: licence classifier is MIT, matching `LICENSE`; add `project_urls` and `keywords` (part of #1525)
 * Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
 * Fix Cognito `TokenGeneration_*` trigger sources being sent as an invalid `TokenGeneration` key; they attach as `PreTokenGeneration` (#1511)
