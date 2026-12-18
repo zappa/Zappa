@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -3947,7 +3947,7 @@ class TestZappa(unittest.TestCase):
         )
 
         f = io.StringIO()
-        with redirect_stdout(f):
+        with redirect_stderr(f):
             zappa_cli.certify()
             zappa_cli.zappa.create_domain_name.assert_called_once()
             zappa_cli.zappa.update_route53_records.assert_called_once()
@@ -3959,7 +3959,7 @@ class TestZappa(unittest.TestCase):
         zappa_cli.zappa.domain_names["test.example.com"] = "*.example.com"
 
         f = io.StringIO()
-        with redirect_stdout(f):
+        with redirect_stderr(f):
             zappa_cli.certify()
             zappa_cli.zappa.update_domain_name.assert_called_once()
             zappa_cli.zappa.update_route53_records.assert_not_called()
@@ -3977,7 +3977,7 @@ class TestZappa(unittest.TestCase):
         zappa_cli.zappa.domain_names["test.example.com"] = ""
 
         f = io.StringIO()
-        with redirect_stdout(f):
+        with redirect_stderr(f):
             zappa_cli.certify()
             zappa_cli.zappa.create_domain_name.assert_called_once()
             zappa_cli.zappa.update_route53_records.assert_not_called()

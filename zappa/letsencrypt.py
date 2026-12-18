@@ -45,6 +45,7 @@ def get_cert_and_update_domain(
     api_stage,
     domain=None,
     manual=False,
+    print_certificate=True,
 ):
     """
     Main cert installer path.
@@ -78,7 +79,7 @@ def get_cert_and_update_domain(
                         lambda_name=lambda_name,
                         stage=api_stage,
                     )
-                    print(
+                    LOGGER.info(
                         "Created a new domain name. "
                         "Please note that it can take up to 40 minutes "
                         "for this domain to be created and propagated through AWS, "
@@ -95,7 +96,7 @@ def get_cert_and_update_domain(
                         lambda_name=lambda_name,
                         stage=api_stage,
                     )
-        else:
+        elif print_certificate:
             print("Cerificate body:\n")
             print(certificate_body)
 
@@ -106,7 +107,7 @@ def get_cert_and_update_domain(
             print(certificate_chain)
 
     except Exception as e:
-        print(e)
+        LOGGER.error("%s", e)
         return False
 
     return True
@@ -285,7 +286,7 @@ def get_cert(zappa_instance, log=LOGGER, CA=DEFAULT_CA):
             raise ValueError("Could not find Zone ID for: " + domain)
         zappa_instance.set_dns_challenge_txt(zone_id, domain, digest)  # resp is unused
 
-        print("Waiting for DNS to propagate..")
+        LOGGER.info("Waiting for DNS to propagate..")
 
         # What's optimal here?
         # import time  # double import; import in loop; shadowed import
