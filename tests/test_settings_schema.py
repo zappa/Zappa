@@ -29,6 +29,14 @@ INTENTIONALLY_INVALID_STAGES = {"archfail", "num_retained_versions_invalid_type"
 
 
 class CheckStageSettingsTestCase(unittest.TestCase):
+    def test_asgi_lifespan_boolean(self):
+        """ASGI lifespan accepts only boolean values."""
+        for value in (True, False):
+            self.assertEqual(check_stage_settings("dev", {"asgi_lifespan": value}), [])
+        for value in ("true", 1, None):
+            problems = check_stage_settings("dev", {"asgi_lifespan": value})
+            self.assertEqual([problem.level for problem in problems], ["error"])
+
     def test_unknown_key_with_suggestion(self):
         problems = check_stage_settings("dev", {"slim_hander": True})
         self.assertEqual(

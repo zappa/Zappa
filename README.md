@@ -252,7 +252,7 @@ $ zappa settings --stage dev --config app_function=app.app --config s3_bucket=my
 | Default IAM policy | Overly permissive; [customize for production](#custom-aws-iam-roles-and-policies-for-execution) |
 | Event function naming | Pattern `^[._A-Za-z0-9]{0,63}$` — [no hyphens allowed](#eventbridge-rule-naming) |
 | Async task args | Must be JSON-serializable, [under 256K](#restrictions) |
-| ASGI limitations | [No WebSocket via ASGI](#asgi-limitations), no lifespan protocol, no streaming responses |
+| ASGI limitations | [No WebSocket via ASGI](#asgi-limitations), opt-in lifespan startup without shutdown, no streaming responses |
 | Static files | Not designed for static assets; [use S3 + CloudFront](#serving-static-files--binary-uploads) |
 | VPC internet access | Lambda in VPC [requires NAT gateway](#running-tasks-in-a-vpc) for internet access |
 
@@ -1203,6 +1203,7 @@ to change Zappa's behavior. Use these at your own risk!
         "api_key_required": false, // enable securing API Gateway endpoints with x-api-key header (default False)
         "api_key": "your_api_key_id", // optional, use an existing API key. The option "api_key_required" must be true to apply
         "app_type": "asgi", // optional, set to "asgi" to run an ASGI app (FastAPI, Starlette, Quart). When omitted, Zappa auto-detects async callables or defaults to WSGI.
+        "asgi_lifespan": false, // Set to true to run ASGI startup once per Lambda execution environment.
         "apigateway_enabled": true, // Set to false if you don't want to create an API Gateway resource. Default true.
         "apigateway_description": "My funky application!", // Define a custom description for the API Gateway console. Default None.
         "assume_policy": "my_assume_policy.json", // optional, IAM assume policy JSON file
@@ -2079,7 +2080,7 @@ No additional dependencies are required — `asyncio` is part of the Python stan
 #### ASGI Limitations
 
 - **WebSocket** connections are not supported through the ASGI handler. Use the [WebSocket Support](#websocket-support) feature for WebSocket APIs.
-- **ASGI Lifespan** protocol (startup/shutdown events) is not implemented. Lambda functions are short-lived, so per-request lifespan events would add overhead without benefit.
+- **ASGI lifespan** is disabled by default. Set `"asgi_lifespan": true` for an explicit or auto-detected ASGI app. During a cold start, Zappa waits for `lifespan.startup.complete` before serving requests. Warm invocations reuse the same event loop and open lifespan context, so resources such as async database pools remain usable. Each request receives a shallow copy of the lifespan state. Lambda provides no reliable shutdown hook, so Zappa never sends `lifespan.shutdown`.
 - **Streaming responses** are collected in memory before returning. Lambda does not support streaming HTTP responses via API Gateway.
 
 ### WebSocket Support
