@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import functools
 import json
 import unittest
+from unittest.mock import patch
 
 from asgiref.sync import markcoroutinefunction
 
@@ -20,6 +22,79 @@ class TestASGI(unittest.TestCase):
         LambdaHandler._LambdaHandler__instance = None
         LambdaHandler.settings = None
         LambdaHandler.settings_name = None
+
+    @patch("tests.test_asgi_autodetect_settings.ASGI_LIFESPAN", True, create=True)
+    def test_lifespan_warm_requests(self):
+        """Auto-detected ASGI apps share startup resources across v1 and v2 requests."""
+        events = []
+        loops = []
+        resource = object()
+
+        async def app(scope, receive, send):
+            """Expose a resource only while the lifespan context is active."""
+            loops.append(asyncio.get_running_loop())
+            if scope["type"] == "lifespan":
+                events.append((await receive())["type"])
+                await asyncio.sleep(0)
+                scope["state"]["resource"] = resource
+                events.append("ready")
+                await send({"type": "lifespan.startup.complete"})
+                try:
+                    await receive()
+                finally:
+                    events.append("closed")
+            else:
+                events.append(scope["type"])
+                self.assertIs(scope["state"].pop("resource"), resource)
+                await send({"type": "http.response.start", "status": 200})
+                await send({"type": "http.response.body", "body": b"ok"})
+
+        settings = "tests.test_asgi_autodetect_settings"
+        with patch("tests.test_asgi_app.app", app):
+            handler = LambdaHandler(settings)
+            self.addCleanup(handler.lifespan_runner.close)
+            self.assertEqual(events, ["lifespan.startup", "ready"])
+            v1 = {"httpMethod": "GET", "path": "/", "headers": {"Host": "example.com"}, "requestContext": {}}
+            v2 = {
+                "version": "2.0",
+                "routeKey": "$default",
+                "rawPath": "/",
+                "headers": {"host": "example.com"},
+                "requestContext": {"http": {"method": "GET", "path": "/"}},
+            }
+            for event in (v1, v2):
+                self.assertEqual(LambdaHandler(settings).handler(event, None)["body"], "ok")
+            self.assertEqual(events, ["lifespan.startup", "ready", "http", "http"])
+            self.assertEqual(loops, [handler.lifespan_runner.loop] * 3)
+
+    @patch("tests.test_asgi_settings.ASGI_LIFESPAN", True, create=True)
+    def test_lifespan_startup_failures_retry(self):
+        """Each failed startup releases its loop and allows a fresh initialization."""
+        loops = []
+
+        async def app(scope, receive, send):
+            """Exercise each startup failure mode before finally succeeding."""
+            loops.append(asyncio.get_running_loop())
+            await receive()
+            if len(loops) == 1:
+                await send({"type": "lifespan.startup.failed", "message": "pool unavailable"})
+            elif len(loops) == 2:
+                raise ValueError("bad config")
+            elif len(loops) == 3:
+                return
+            else:
+                await send({"type": "lifespan.startup.complete"})
+            await receive()
+
+        settings = "tests.test_asgi_settings"
+        with patch("tests.test_asgi_app.app", app):
+            for error, message in [(RuntimeError, "pool unavailable"), (ValueError, "bad config"), (RuntimeError, "exited")]:
+                with self.assertRaisesRegex(error, message):
+                    LambdaHandler(settings)
+                self.assertTrue(loops[-1].is_closed())
+            handler = LambdaHandler(settings)
+            self.addCleanup(handler.lifespan_runner.close)
+            self.assertEqual(len(loops), 4)
 
     def test_asgi_v2_function_url(self):
         """Ensure ASGI apps handle v2 Function URL events (no stage)."""
@@ -76,6 +151,7 @@ class TestASGI(unittest.TestCase):
         # The URL should include the stage prefix via root_path
         self.assertIn("/dev/return/request/url", response["body"])
 
+    @patch("tests.test_asgi_settings.ASGI_LIFESPAN", False, create=True)
     def test_asgi_v1_basic(self):
         """Ensure ASGI apps handle v1 API Gateway events."""
         lh = LambdaHandler("tests.test_asgi_settings")
@@ -372,6 +448,7 @@ class TestASGI(unittest.TestCase):
         data = json.loads(response["body"])
         self.assertEqual(data["message"], "hello")
 
+    @patch("tests.test_wsgi_script_name_settings.ASGI_LIFESPAN", True, create=True)
     def test_wsgi_backward_compatibility(self):
         """Ensure Flask (WSGI) apps still work correctly and are NOT detected as ASGI."""
         lh = LambdaHandler("tests.test_wsgi_script_name_settings")

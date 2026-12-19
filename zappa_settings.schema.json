@@ -134,6 +134,11 @@
             "arm64"
           ]
         },
+        "asgi_lifespan": {
+          "type": "boolean",
+          "description": "Run ASGI lifespan startup once per Lambda execution environment. Shutdown is not guaranteed.",
+          "default": false
+        },
         "assume_policy": {
           "type": "string",
           "description": "Path to an IAM assume-role policy JSON file."
