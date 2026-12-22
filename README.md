@@ -1718,6 +1718,8 @@ either the _role_name_ or _role_arn_ in your Zappa settings file.
 Ongoing discussion about the minimum policy requirements necessary for a Zappa deployment [can be found here](https://github.com/Miserlou/Zappa/issues/244).
 A more robust solution to managing these entitlements will likely be implemented soon.
 
+The default Lambda execution policy no longer grants `route53:*`. If your application calls Route 53 at runtime, add the specific actions and resources it needs to `extra_permissions` before updating a Zappa-managed role. The credentials used by `zappa certify` still need permission to manage DNS records when Route 53 is enabled.
+
 To add permissions to the default Zappa execution policy, use the `extra_permissions` setting:
 
 ```javascript
