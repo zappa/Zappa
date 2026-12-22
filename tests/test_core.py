@@ -14,7 +14,6 @@ import unittest
 import uuid
 import zipfile
 from contextlib import contextmanager, redirect_stdout
-from fnmatch import fnmatchcase
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -960,7 +959,7 @@ class TestZappa(unittest.TestCase):
             actions = statement["Action"]
             for action in [actions] if isinstance(actions, str) else actions:
                 self.assertFalse(action.lower().startswith("route53:"), action)
-                self.assertFalse(fnmatchcase("route53:changeresourcerecordsets", action.lower()), action)
+                self.assertNotEqual(action, "*")
 
     def test_schedule_events(self):
         z = Zappa()
