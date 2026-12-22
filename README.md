@@ -1693,11 +1693,18 @@ the `profile_name` setting, which will correspond to a profile in your AWS crede
 
 The default IAM policy created by Zappa for executing the Lambda is very permissive.
 It grants access to all actions for
-all resources for types CloudWatch, S3, Kinesis, SNS, SQS, DynamoDB, and Route53; lambda:InvokeFunction and lambda:InvokeFunctionUrl
-for all Lambda resources; Put to all X-Ray resources; and all Network Interface operations to all EC2
+all resources for types CloudWatch, S3, Kinesis, SNS, SQS, DynamoDB, and Route53;
+Put to all X-Ray resources; and all Network Interface operations to all EC2
 resources. While this allows most Lambdas to work correctly with no extra permissions, it is
 generally not an acceptable set of permissions for most continuous integration pipelines or
 production deployments. Instead, you will probably want to manually manage your IAM policies.
+
+The default execution role grants `lambda:InvokeFunction` only on the deployed function
+so Zappa's asynchronous tasks can invoke it. It no longer grants `lambda:InvokeFunctionUrl`.
+If your application invokes other functions, aliases, or IAM-protected function URLs,
+grant the required actions on the specific target ARNs through `extra_permissions`
+before updating. This change does not affect deployment credentials or the resource
+policy controlling inbound requests to your function URL.
 
 To manually define the policy of your Lambda execution role, you must set _manage_roles_ to false and define
 either the _role_name_ or _role_arn_ in your Zappa settings file.
