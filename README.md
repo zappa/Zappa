@@ -1693,7 +1693,7 @@ the `profile_name` setting, which will correspond to a profile in your AWS crede
 
 The default IAM policy created by Zappa for executing the Lambda is very permissive.
 It grants access to all actions for
-all resources for types CloudWatch, S3, Kinesis, SNS, SQS, DynamoDB, and Route53; lambda:InvokeFunction and lambda:InvokeFunctionUrl
+all resources for types CloudWatch, S3, Kinesis, SNS, SQS, and DynamoDB; lambda:InvokeFunction and lambda:InvokeFunctionUrl
 for all Lambda resources; Put to all X-Ray resources; and all Network Interface operations to all EC2
 resources. While this allows most Lambdas to work correctly with no extra permissions, it is
 generally not an acceptable set of permissions for most continuous integration pipelines or
@@ -1717,6 +1717,14 @@ either the _role_name_ or _role_arn_ in your Zappa settings file.
 
 Ongoing discussion about the minimum policy requirements necessary for a Zappa deployment [can be found here](https://github.com/Miserlou/Zappa/issues/244).
 A more robust solution to managing these entitlements will likely be implemented soon.
+
+When Route 53 is enabled, `zappa certify` uses the deployment credentials configured for
+the Zappa CLI to manage DNS records. These credentials need the Route 53 permissions
+listed in the [example deployment policy](example/policy/deploy.json).
+
+The default Lambda execution policy no longer grants `route53:*`. If your application
+calls Route 53 at runtime, add the specific actions and resources it needs to
+`extra_permissions` before updating a Zappa-managed role.
 
 To add permissions to the default Zappa execution policy, use the `extra_permissions` setting:
 
