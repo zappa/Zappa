@@ -952,6 +952,43 @@ class TestZappa(unittest.TestCase):
         json.loads(ASSUME_POLICY)
         json.loads(ATTACH_POLICY)
 
+    def test_default_execution_policy_limits_invocation_to_self(self):
+        z = Zappa(aws_region="us-gov-west-1", load_credentials=False)
+        z.iam = mock.MagicMock()
+        role = z.iam.Role.return_value
+        role.arn = "arn:aws-us-gov:iam::123456789012:role/app-dev"
+        role.assume_role_policy_document = json.loads(ASSUME_POLICY)
+        for name in ("app-dev", "app-prod"):
+            z.create_iam_roles(lambda_name=name)
+            policy = json.loads(z.iam.RolePolicy.return_value.put.call_args.kwargs["PolicyDocument"])
+            grants = [s for s in policy["Statement"] if "lambda:" in str(s["Action"]).lower()]
+            self.assertEqual(
+                grants,
+                [
+                    {
+                        "Effect": "Allow",
+                        "Action": "lambda:InvokeFunction",
+                        "Resource": f"arn:aws-us-gov:lambda:us-gov-west-1:123456789012:function:{name}",
+                    }
+                ],
+            )
+
+    def test_custom_execution_policy_keeps_explicit_permissions(self):
+        z = Zappa(aws_region="us-east-1", load_credentials=False)
+        z.iam = mock.MagicMock()
+        z.iam.Role.return_value.assume_role_policy_document = json.loads(ASSUME_POLICY)
+        z.attach_policy = json.dumps({"Version": "2012-10-17", "Statement": []})
+        z.extra_permissions = [
+            {
+                "Effect": "Allow",
+                "Action": "lambda:InvokeFunction",
+                "Resource": "arn:aws:lambda:us-east-1:123456789012:function:b",
+            }
+        ]
+        z.create_iam_roles(lambda_name="a")
+        policy = json.loads(z.iam.RolePolicy.return_value.put.call_args.kwargs["PolicyDocument"])
+        self.assertEqual(policy["Statement"], z.extra_permissions)
+
     def test_schedule_events(self):
         z = Zappa()
         path = os.getcwd()

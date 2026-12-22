@@ -11,16 +11,6 @@
         {
             "Effect": "Allow",
             "Action": [
-                "lambda:InvokeFunction",
-                "lambda:InvokeFunctionUrl"
-            ],
-            "Resource": [
-                "*"
-            ]
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
                 "xray:PutTraceSegments",
                 "xray:PutTelemetryRecords"
             ],

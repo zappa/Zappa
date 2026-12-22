@@ -3499,9 +3499,10 @@ class Zappa:
         self.credentials_arn = role.arn
         return role, self.credentials_arn
 
-    def create_iam_roles(self):
+    def create_iam_roles(self, lambda_name=None):
         """
-        Create and defines the IAM roles and policies necessary for Zappa.
+        Create the IAM role and policies necessary for Zappa.
+        Pass lambda_name to allow the default role to invoke that function for async tasks.
         If the IAM role already exists, it will be updated if necessary.
         """
         attach_policy_obj = json.loads(self.attach_policy)
@@ -3510,7 +3511,6 @@ class Zappa:
         if self.extra_permissions:
             for permission in self.extra_permissions:
                 attach_policy_obj["Statement"].append(dict(permission))
-            self.attach_policy = json.dumps(attach_policy_obj)
 
         updated = False
 
@@ -3525,18 +3525,29 @@ class Zappa:
             self.credentials_arn = role.arn
             updated = True
 
+        # LambdaAsyncResponse invokes the current function by its unqualified name.
+        if lambda_name and self.attach_policy == ATTACH_POLICY:
+            _, partition, _, _, account, _ = role.arn.split(":", 5)
+            attach_policy_obj["Statement"].append(
+                {
+                    "Effect": "Allow",
+                    "Action": "lambda:InvokeFunction",
+                    "Resource": f"arn:{partition}:lambda:{self.aws_region}:{account}:function:{lambda_name}",
+                }
+            )
+
         # create or update the role's policies if needed
         policy = self.iam.RolePolicy(self.role_name, "zappa-permissions")
         try:
             if policy.policy_document != attach_policy_obj:
                 logger.info(f"Updating zappa-permissions policy on {self.role_name} IAM Role.")
 
-                policy.put(PolicyDocument=self.attach_policy)
+                policy.put(PolicyDocument=json.dumps(attach_policy_obj))
                 updated = True
 
         except botocore.client.ClientError:
             logger.info(f"Creating zappa-permissions policy on {self.role_name} IAM Role.")
-            policy.put(PolicyDocument=self.attach_policy)
+            policy.put(PolicyDocument=json.dumps(attach_policy_obj))
             updated = True
 
         if role.assume_role_policy_document != assume_policy_obj and set(
