@@ -1512,6 +1512,47 @@ class TestZappa(unittest.TestCase):
             self.assertIn(create_alias_call, calls)
             self.assertLess(calls.index(ready_call), calls.index(create_alias_call))
 
+    def test_update_moves_alb_alias_only_to_final_version(self):
+        """
+        Test that `zappa update` moves the ALB alias once, to the last
+        version it publishes. With provisioned concurrency that is the one
+        update_lambda_configuration publishes, not the code-only one.
+        Regression test for https://github.com/zappa/Zappa/issues/1481
+        """
+        for stage, final_version in (
+            ("provisioned_concurrency_enabled_no_qualifier", "2"),
+            ("snap_start_disabled", "1"),
+        ):
+            with self.subTest(stage=stage):
+                zappa_cli = ZappaCLI()
+                zappa_cli.api_stage = stage
+                zappa_cli.load_settings("tests/test_settings.yaml")
+                zappa_cli.use_apigateway = False
+                zappa_cli.zappa.credentials_arn = object()
+
+                with mock.patch.object(zappa_cli, "schedule"), mock.patch.object(
+                    zappa_cli.zappa, "lambda_client"
+                ) as mock_client:
+                    mock_client.update_function_code.return_value = {
+                        "FunctionArn": "arn:aws:lambda:us-east-1:123:function:test",
+                        "Version": "1",
+                    }
+                    mock_client.list_versions_by_function.return_value = {"Versions": [{"Version": "$LATEST"}]}
+                    mock_client.publish_version.return_value = {
+                        "FunctionArn": "arn:aws:lambda:us-east-1:123:function:test:2",
+                        "Version": "2",
+                    }
+                    mock_client.get_provisioned_concurrency_config.return_value = {"Status": "READY"}
+
+                    zappa_cli.update(docker_image_uri="123456789.dkr.ecr.us-east-1.amazonaws.com/test:latest")
+
+                    alb_alias_versions = [
+                        call.kwargs["FunctionVersion"]
+                        for call in mock_client.update_alias.call_args_list
+                        if call.kwargs["Name"] == ALB_LAMBDA_ALIAS
+                    ]
+                    self.assertEqual([final_version], alb_alias_versions)
+
     def test_provisioned_concurrency_publishes_version_after_config_update(self):
         """
         Test that update_lambda_configuration publishes the provisioned-

@@ -1402,6 +1402,7 @@ class Zappa:
         concurrency=None,
         docker_image_uri=None,
         snap_start=None,
+        provisioned_concurrency=None,
     ):
         """
         Given a bucket and key (or a local path) of a valid Lambda-zip,
@@ -1423,12 +1424,15 @@ class Zappa:
         resource_arn = response["FunctionArn"]
         version = response["Version"]
 
-        # If SnapStart is enabled, update_lambda_configuration will publish
-        # and validate the final version before moving the ALB alias. The
-        # code-only version returned here is not the version ALB should use.
+        # If SnapStart or provisioned concurrency is enabled,
+        # update_lambda_configuration will publish and validate the final
+        # version before moving the ALB alias. The code-only version returned
+        # here is not the version ALB should use.
         # Related: https://github.com/Miserlou/Zappa/pull/1730
         #          https://github.com/Miserlou/Zappa/issues/1823
-        if not snap_start or snap_start == "None":
+        #          https://github.com/zappa/Zappa/issues/1481
+        needs_extra_publish = (snap_start and snap_start != "None") or provisioned_concurrency is not None
+        if not needs_extra_publish:
             self.migrate_lambda_alias(function_name, ALB_LAMBDA_ALIAS, version, create_if_missing=False)
 
         if concurrency is not None:
