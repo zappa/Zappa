@@ -21,7 +21,12 @@ from werkzeug.wrappers import Response
 # This file may be copied into a project's root,
 # so handle both scenarios.
 try:
-    from zappa.asgi import ASGIHandler, LifespanRunner, create_asgi_request_body, create_asgi_scope
+    from zappa.asgi import (
+        ASGIHandler,
+        LifespanRunner,
+        create_asgi_request_body,
+        create_asgi_scope,
+    )
     from zappa.middleware import ZappaWSGIMiddleware
     from zappa.utilities import (
         DEFAULT_TEXT_MIMETYPES,
@@ -30,7 +35,12 @@ try:
     )
     from zappa.wsgi import common_log, create_wsgi_request
 except ImportError:  # pragma: no cover
-    from .asgi import ASGIHandler, LifespanRunner, create_asgi_request_body, create_asgi_scope
+    from .asgi import (
+        ASGIHandler,
+        LifespanRunner,
+        create_asgi_request_body,
+        create_asgi_scope,
+    )
     from .middleware import ZappaWSGIMiddleware
     from .utilities import DEFAULT_TEXT_MIMETYPES, import_and_get_function, parse_s3_url
     from .wsgi import common_log, create_wsgi_request
