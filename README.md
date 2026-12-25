@@ -642,6 +642,8 @@ want to keep those logs, you can specify the `--remove-logs` argument to purge t
 
     $ zappa undeploy production --remove-logs
 
+If the stage has a `cognito` setting, `undeploy` also detaches the function from that user pool's triggers. `zappa update` detaches the function from every trigger that is not in `cognito.triggers`, including any you attached by hand. If you want to remove the whole `cognito` setting or change its `user_pool`, first run `zappa update` with an empty `triggers` list: Zappa only cleans up the user pool that is currently in the settings.
+
 ### Package
 
 If you want to build your application package without actually uploading and registering it as a Lambda function, you can use the `package` command:

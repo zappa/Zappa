@@ -2977,25 +2977,42 @@ class Zappa:
                 ],
             )
 
-    def update_cognito(self, lambda_name, user_pool, lambda_configs, lambda_arn):
-        LambdaConfig = {}
-        for config in lambda_configs:
-            LambdaConfig[config] = lambda_arn
-        description = self.cognito_client.describe_user_pool(UserPoolId=user_pool)
+    @staticmethod
+    def drop_function_triggers(lambda_config, lambda_arn, keep=()):
+        """
+        Return a copy of a user pool's LambdaConfig without the entries that invoke
+        the given function, except those whose key is in `keep`.
+        Entries of other functions are returned as they are.
+        """
+        # See: https://github.com/zappa/Zappa/issues/1512
+        # A function ARN without a version or alias has 7 parts.
+        function_arn = lambda_arn.split(":")[:7]
+        remaining = {}
+        for key, value in lambda_config.items():
+            # Some entries are {"LambdaVersion": ..., "LambdaArn": ...} instead of an ARN.
+            arn = value.get("LambdaArn", "") if isinstance(value, dict) else value
+            # PreTokenGenerationConfig is the versioned form of the PreTokenGeneration trigger.
+            trigger = "PreTokenGeneration" if key == "PreTokenGenerationConfig" else key
+            if trigger in keep or arn.split(":")[:7] != function_arn:
+                remaining[key] = value
+        return remaining
+
+    def update_user_pool_lambda_config(self, user_pool, description, lambda_config):
+        """
+        Set a user pool's LambdaConfig, keeping every other setting in its
+        `describe_user_pool` description.
+        """
         # UpdateUserPool resets every attribute that is left out of the request,
         # so send back everything it accepts, not just a fixed subset (#1496).
         updatable = self.cognito_client.meta.service_model.operation_model("UpdateUserPool").input_shape.members
         description_kwargs = {}
         for key, value in description["UserPool"].items():
-            if key == "LambdaConfig":
-                description_kwargs[key] = {**value, **LambdaConfig}
-                logger.debug("LambdaConfig: %s", description_kwargs[key])
-            elif key == "Name" and "PoolName" in updatable:
+            if key == "Name" and "PoolName" in updatable:
                 description_kwargs["PoolName"] = value
             elif key in updatable and key != "UserPoolId":
                 description_kwargs[key] = value
-        if "LambdaConfig" not in description_kwargs:
-            description_kwargs["LambdaConfig"] = LambdaConfig
+        description_kwargs["LambdaConfig"] = lambda_config
+        logger.debug("LambdaConfig: %s", lambda_config)
         if "TemporaryPasswordValidityDays" in description_kwargs["Policies"]["PasswordPolicy"]:
             description_kwargs["AdminCreateUserConfig"].pop("UnusedAccountValidityDays", None)
         if "UnusedAccountValidityDays" in description_kwargs["AdminCreateUserConfig"]:
@@ -3005,6 +3022,27 @@ class Zappa:
         result = self.cognito_client.update_user_pool(UserPoolId=user_pool, **description_kwargs)
         if result["ResponseMetadata"]["HTTPStatusCode"] != 200:
             logger.error("Cognito:  Failed to update user pool: %s", result)
+
+    def remove_cognito_triggers(self, user_pool, lambda_arn):
+        """
+        Detach a function from every trigger of a user pool.
+        """
+        description = self.cognito_client.describe_user_pool(UserPoolId=user_pool)
+        existing = description["UserPool"].get("LambdaConfig", {})
+        remaining = self.drop_function_triggers(existing, lambda_arn)
+        if remaining != existing:
+            self.update_user_pool_lambda_config(user_pool, description, remaining)
+
+    def update_cognito(self, lambda_name, user_pool, lambda_configs, lambda_arn):
+        """
+        Attach a function to the given triggers of a user pool, and detach it from the others.
+        """
+        description = self.cognito_client.describe_user_pool(UserPoolId=user_pool)
+        existing = description["UserPool"].get("LambdaConfig", {})
+        lambda_config = self.drop_function_triggers(existing, lambda_arn, keep=lambda_configs)
+        for config in lambda_configs:
+            lambda_config[config] = lambda_arn
+        self.update_user_pool_lambda_config(user_pool, description, lambda_config)
 
         # Now we need to add a policy to the IAM that allows cognito access
         result = self.create_event_permission(

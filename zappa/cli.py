@@ -1517,6 +1517,10 @@ class ZappaCLI:
 
         self.unschedule()  # removes event triggers, including warm up event.
 
+        # Needs the function's ARN, so detach before the function is deleted.
+        # See: https://github.com/zappa/Zappa/issues/1512
+        self.remove_cognito_triggers()
+
         self.zappa.delete_lambda_function(self.lambda_name)
         if remove_logs:
             self.zappa.remove_lambda_function_logs(self.lambda_name)
@@ -1549,6 +1553,24 @@ class ZappaCLI:
                 self.zappa.delete_efs(self.lambda_name)
 
         click.echo(click.style("Done", fg="green", bold=True) + "!")
+
+    def remove_cognito_triggers(self):
+        """
+        Detach this function from the configured cognito user pool
+        """
+        user_pool = self.cognito.get("user_pool") if self.cognito else None
+        if not user_pool:
+            return
+        lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
+        try:
+            self.zappa.remove_cognito_triggers(user_pool, lambda_arn)
+        except botocore.exceptions.ClientError as e:
+            # e.g. the user pool is already deleted; this must not block the rest of undeploy.
+            click.echo(
+                click.style("Warning!", fg="red", bold=True)
+                + f" Could not detach {self.lambda_name} from Cognito user pool {user_pool}: {e}\n"
+                + "If the user pool still exists, remove the function's triggers from it by hand."
+            )
 
     def update_cognito_triggers(self):
         """

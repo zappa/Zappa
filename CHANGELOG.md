@@ -9,6 +9,8 @@
   - `CustomEmailSender_*` and `CustomSMSSender_*` sources stop `zappa deploy` and `zappa update` with a message naming the source instead of failing in botocore or being dropped.
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
+* Fix Cognito triggers staying attached to the user pool: `zappa undeploy` detaches the function, and `zappa update` detaches triggers removed from `cognito.triggers` (#1512)
+  - Triggers that point at other functions are left as they are. Removing the whole `cognito` setting, or changing `user_pool`, does not clean up the previous pool.
 
 ## 0.63.1
 
