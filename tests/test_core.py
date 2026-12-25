@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -28,7 +28,15 @@ from click.exceptions import ClickException
 from click.globals import resolve_color_default
 from packaging import version
 
-from zappa.cli import ZappaCLI, disable_click_colors, shamelessly_promote
+from zappa import SUPPORTED_VERSIONS
+from zappa.cli import (
+    NONINTERACTIVE_ENV_VAR,
+    ZappaCLI,
+    disable_click_colors,
+    get_noninteractive_reason,
+    is_interactive,
+    shamelessly_promote,
+)
 from zappa.core import (
     ALB_LAMBDA_ALIAS,
     ASSUME_POLICY,
@@ -49,7 +57,11 @@ from zappa.letsencrypt import (
     register_account,
     sign_certificate,
 )
-from zappa.utilities import DEFAULT_EFS_MOUNT_POINT
+from zappa.utilities import (
+    DEFAULT_EFS_MOUNT_POINT,
+    get_runtime_from_python_version,
+    get_venv_from_python_version,
+)
 from zappa.wsgi import common_log, create_wsgi_request
 
 from .utils import get_sys_versioninfo
@@ -108,6 +120,37 @@ class TestZappa(unittest.TestCase):
             path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
             self.assertTrue(os.path.isfile(path))
             os.remove(path)
+
+    def test_create_lambda_package_without_venv(self):
+        # `--no_venv`: no virtualenv detected, so the running interpreter's environment is packaged
+        with mock.patch("zappa.core.Zappa.get_current_venv", return_value=None), mock.patch(
+            "zappa.core.Zappa.get_installed_packages", return_value={}
+        ):
+            z = Zappa(runtime="python3.13")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+    def test_create_lambda_package_without_venv_keeps_project_folder_named_like_prefix(self):
+        # Interpreter environment `<root>/usr/local` must not exclude the project folder `local`
+        handler_file = os.path.realpath(__file__)
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            prefix = Path(tempdir) / "usr" / "local"
+            (prefix / "lib" / get_venv_from_python_version() / "site-packages").mkdir(parents=True)
+            project = Path(tempdir) / "project"
+            (project / "local").mkdir(parents=True)
+            (project / "local" / "module.py").write_text("VALUE = 1\n")
+            try:
+                os.chdir(project)
+                with mock.patch("zappa.core.Zappa.get_current_venv", return_value=None), mock.patch(
+                    "zappa.core.Zappa.get_installed_packages", return_value={}
+                ), mock.patch.object(sys, "prefix", str(prefix)):
+                    path = Zappa(runtime="python3.13").create_lambda_zip(handler_file=handler_file)
+                with zipfile.ZipFile(path) as lambda_zip:
+                    self.assertIn("local/module.py", lambda_zip.namelist())
+            finally:
+                os.chdir(current_dir)
 
     def test_get_manylinux_python39(self):
         z = Zappa(runtime="python3.9")
@@ -267,6 +310,33 @@ class TestZappa(unittest.TestCase):
             return_value=mock_installed_packages,
         ):
             z = Zappa(runtime="python3.14")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+    def test_get_manylinux_python315(self):
+        z = Zappa(runtime="python3.15")
+        self.assertIsNotNone(z.get_cached_manylinux_wheel("psycopg-binary", "3.3.9"))
+        self.assertIsNone(z.get_cached_manylinux_wheel("derp_no_such_thing", "0.0"))
+
+        # mock with a known manylinux wheel package so that code for downloading them gets invoked
+        mock_installed_packages = {"psycopg-binary": "3.3.9"}
+        with mock.patch(
+            "zappa.core.Zappa.get_installed_packages",
+            return_value=mock_installed_packages,
+        ):
+            z = Zappa(runtime="python3.15")
+            path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
+            self.assertTrue(os.path.isfile(path))
+            os.remove(path)
+
+        # same, but with an ABI3 package
+        mock_installed_packages = {"cryptography": "46.0.3"}
+        with mock.patch(
+            "zappa.core.Zappa.get_installed_packages",
+            return_value=mock_installed_packages,
+        ):
+            z = Zappa(runtime="python3.15")
             path = z.create_lambda_zip(handler_file=os.path.realpath(__file__))
             self.assertTrue(os.path.isfile(path))
             os.remove(path)
@@ -1628,6 +1698,83 @@ class TestZappa(unittest.TestCase):
             "Version": new_version,
         }
 
+    @staticmethod
+    def _slim_handler_zip(archive_path):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("zappa_settings.py", "SLIM_HANDLER=True\nARCHIVE_PATH='{0}'\n".format(archive_path))
+        return buf.getvalue()
+
+    @mock.patch("zappa.core.requests.get")
+    def test_rollback_aborts_when_slim_handler_archive_is_gone(self, requests_get_mock):
+        z = Zappa()
+        z.credentials_arn = object()
+        z.s3_client = mock.MagicMock()
+        z.s3_client.head_object.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject"
+        )
+
+        with mock.patch.object(z, "lambda_client") as mock_client:
+            self._mock_rollback_prerequisites(mock_client, requests_get_mock)
+            requests_get_mock.return_value.content = self._slim_handler_zip("s3://bucket/test-100.tar.gz")
+
+            with self.assertRaises(ValueError) as ctx:
+                z.rollback_lambda_function_version("test", versions_back=1)
+
+            self.assertIn("s3://bucket/test-100.tar.gz", str(ctx.exception))
+            z.s3_client.head_object.assert_called_once_with(Bucket="bucket", Key="test-100.tar.gz")
+            mock_client.update_function_code.assert_not_called()
+
+    @mock.patch("zappa.core.requests.get")
+    def test_rollback_proceeds_when_slim_handler_archive_exists(self, requests_get_mock):
+        z = Zappa()
+        z.credentials_arn = object()
+        z.s3_client = mock.MagicMock()
+
+        with mock.patch.object(z, "lambda_client") as mock_client:
+            self._mock_rollback_prerequisites(mock_client, requests_get_mock)
+            requests_get_mock.return_value.content = self._slim_handler_zip("s3://bucket/test-100.tar.gz")
+
+            z.rollback_lambda_function_version("test", versions_back=1)
+
+            mock_client.update_function_code.assert_called_once()
+
+    @mock.patch("zappa.core.requests.get")
+    def test_rollback_warns_for_current_project_archive(self, requests_get_mock):
+        z = Zappa()
+        z.credentials_arn = object()
+        z.s3_client = mock.MagicMock()
+
+        with mock.patch.object(z, "lambda_client") as mock_client:
+            self._mock_rollback_prerequisites(mock_client, requests_get_mock)
+            requests_get_mock.return_value.content = self._slim_handler_zip("s3://bucket/dev_proj_current_project.tar.gz")
+
+            with self.assertLogs("zappa.core", level="WARNING") as logs:
+                z.rollback_lambda_function_version("test", versions_back=1)
+
+            self.assertIn("latest project code", "\n".join(logs.output))
+            z.s3_client.head_object.assert_not_called()
+            mock_client.update_function_code.assert_called_once()
+
+    def test_list_s3_keys_returns_sizes(self):
+        z = Zappa()
+        z.s3_client = mock.MagicMock()
+        z.s3_client.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": "a-1.tar.gz", "Size": 5}]},
+            {"Contents": [{"Key": "a-2.tar.gz", "Size": 7}]},
+        ]
+        self.assertEqual(z.list_s3_keys("bucket", prefix="a-"), [("a-1.tar.gz", 5), ("a-2.tar.gz", 7)])
+
+    def test_list_s3_keys_warns_on_error(self):
+        z = Zappa()
+        z.s3_client = mock.MagicMock()
+        z.s3_client.get_paginator.return_value.paginate.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": ""}}, "ListObjectsV2"
+        )
+        with self.assertLogs("zappa.core", level="WARNING") as logs:
+            self.assertEqual(z.list_s3_keys("bucket", prefix="a-"), [])
+        self.assertIn("AccessDenied", "\n".join(logs.output))
+
     @mock.patch("zappa.core.requests.get")
     def test_rollback_migrates_alb_alias(self, requests_get_mock):
         """
@@ -2426,7 +2573,9 @@ class TestZappa(unittest.TestCase):
                 assert settings_filepath.exists() is False
 
                 zappa_cli = ZappaCLI()
-                with mock.patch("zappa.cli.ZappaCLI._get_init_env", return_value="dev"), mock.patch(
+                with mock.patch("zappa.cli.get_noninteractive_reason", return_value=None), mock.patch(
+                    "zappa.cli.ZappaCLI._get_init_env", return_value="dev"
+                ), mock.patch(
                     "zappa.cli.ZappaCLI._get_init_profile",
                     return_value=("default", {"region": "us-west-2"}),
                 ), mock.patch(
@@ -2480,8 +2629,8 @@ class TestZappa(unittest.TestCase):
                 # Mock Django as importable so has_django=True
                 django_mock = mock.MagicMock()
                 with mock.patch.dict("sys.modules", {"django": django_mock}), mock.patch(
-                    "zappa.cli.ZappaCLI._get_init_env", return_value="dev"
-                ), mock.patch(
+                    "zappa.cli.get_noninteractive_reason", return_value=None
+                ), mock.patch("zappa.cli.ZappaCLI._get_init_env", return_value="dev"), mock.patch(
                     "zappa.cli.ZappaCLI._get_init_profile",
                     return_value=("default", {"region": "us-east-1"}),
                 ), mock.patch(
@@ -4233,6 +4382,121 @@ class TestZappa(unittest.TestCase):
         expected_key = "{0}_{1}_current_project.tar.gz".format(zappa_cli.api_stage, zappa_cli.project_name)
         zappa_cli.zappa.remove_from_s3.assert_called_once_with(expected_key, zappa_cli.s3_bucket_name)
 
+    def test_slim_handler_archive_path_is_per_deploy(self):
+        # Issue #1383: each handler must point at its own project archive,
+        # otherwise a rollback restores the old handler but loads new code.
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zip_path = "{0}-1700000000.tar.gz".format(zappa_cli.lambda_name)
+
+        settings_s = zappa_cli.get_zappa_settings_string()
+
+        self.assertIn(
+            "ARCHIVE_PATH='s3://{0}/{1}-1700000000.tar.gz'".format(zappa_cli.s3_bucket_name, zappa_cli.lambda_name),
+            settings_s,
+        )
+        self.assertNotIn("_current_project.tar.gz", settings_s)
+
+    def test_slim_handler_keeps_archives_for_retained_versions(self):
+        # Issue #1383: the per-deploy archive must outlive the upload so older
+        # Lambda versions can still load it, pruned to num_retained_versions.
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.num_retained_versions = 2
+        name = zappa_cli.lambda_name
+        zappa_cli.zip_path = "{0}-400.tar.gz".format(name)
+        zappa_cli.handler_path = "handler_{0}-400.zip".format(name)
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.zappa.list_s3_keys.return_value = [
+            ("{0}-300.tar.gz".format(name), 10),
+            ("{0}-100.tar.gz".format(name), 10),
+            ("{0}-400.tar.gz".format(name), 10),
+            ("{0}-200.tar.gz".format(name), 10),
+            ("{0}-extra-50.tar.gz".format(name), 10),
+            ("handler_{0}-400.zip".format(name), 10),
+        ]
+
+        zappa_cli.remove_uploaded_zip()
+
+        removed = [c.args[0] for c in zappa_cli.zappa.remove_from_s3.call_args_list]
+        self.assertEqual(
+            sorted(removed),
+            sorted(["handler_{0}-400.zip".format(name), "{0}-100.tar.gz".format(name), "{0}-200.tar.gz".format(name)]),
+        )
+
+    def test_slim_handler_warns_when_archives_are_never_pruned(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.num_retained_versions = None
+        name = zappa_cli.lambda_name
+        zappa_cli.zip_path = "{0}-200.tar.gz".format(name)
+        zappa_cli.handler_path = "handler_{0}-200.zip".format(name)
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.zappa.list_s3_keys.return_value = [
+            ("{0}-100.tar.gz".format(name), 1024),
+            ("{0}-200.tar.gz".format(name), 1024),
+        ]
+
+        with mock.patch("zappa.cli.click.echo") as echo:
+            zappa_cli.remove_uploaded_zip()
+
+        removed = [c.args[0] for c in zappa_cli.zappa.remove_from_s3.call_args_list]
+        self.assertEqual(removed, ["handler_{0}-200.zip".format(name)])
+        output = " ".join(str(c.args[0]) for c in echo.call_args_list)
+        self.assertIn("num_retained_versions is null", output)
+        self.assertIn("2 on S3, 2.0KiB total", output)
+
+    def test_package_keeps_current_project_archive_path(self):
+        # `zappa package` uploads nothing, so the packaged slim handler keeps
+        # pointing at the shared _current_project.tar.gz key.
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zip_path = "{0}-1700000000.tar.gz".format(zappa_cli.lambda_name)
+
+        def fake_create_package(output=None):
+            self.settings_s = zappa_cli.get_zappa_settings_string()
+
+        with mock.patch.object(zappa_cli, "check_venv"), mock.patch.object(
+            zappa_cli, "create_package", side_effect=fake_create_package
+        ), mock.patch("zappa.cli.os.path.getsize", return_value=1), mock.patch("zappa.cli.click.echo"):
+            zappa_cli.package()
+
+        self.assertIn(
+            "ARCHIVE_PATH='s3://{0}/{1}'".format(zappa_cli.s3_bucket_name, zappa_cli._get_slim_handler_archive_name()),
+            self.settings_s,
+        )
+
+    def test_rollback_reports_missing_archive(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.zappa.rollback_lambda_function_version.side_effect = ValueError("archive gone")
+
+        with self.assertRaises(ClickException) as ctx:
+            zappa_cli.rollback(1)
+        self.assertIn("archive gone", str(ctx.exception))
+
+    def test_undeploy_removes_versioned_slim_handler_archives(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "slim_handler"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.use_alb = False
+        zappa_cli.use_apigateway = False
+        name = zappa_cli.lambda_name
+        zappa_cli.zappa.list_s3_keys.return_value = [("{0}-100.tar.gz".format(name), 1), ("{0}-200.tar.gz".format(name), 1)]
+
+        zappa_cli.undeploy(no_confirm=True)
+
+        removed = [c.args[0] for c in zappa_cli.zappa.remove_from_s3.call_args_list]
+        self.assertIn("{0}-100.tar.gz".format(name), removed)
+        self.assertIn("{0}-200.tar.gz".format(name), removed)
+
     def test_undeploy_skips_archive_cleanup_without_slim_handler(self):
         zappa_cli = ZappaCLI()
         zappa_cli.api_stage = "ttt888"
@@ -5276,6 +5540,54 @@ class TestZappa(unittest.TestCase):
         except RuntimeError:
             self.fail()
 
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "False"})
+    def test_unsupported_newer_version_error(self):
+        from importlib import reload
+
+        _, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            with self.assertRaises(RuntimeError):
+                import zappa
+
+                reload(zappa)
+
+    def test_get_runtime_from_python_version_supported(self):
+        for major, minor in SUPPORTED_VERSIONS:
+            with self.subTest(minor=minor), mock.patch("sys.version_info", get_sys_versioninfo(minor)):
+                self.assertEqual(get_runtime_from_python_version(), f"python{major}.{minor}")
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "False"})
+    def test_get_runtime_from_python_version_not_yet_supported(self):
+        _, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            with self.assertRaisesRegex(ValueError, "not yet supported"):
+                get_runtime_from_python_version()
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "True"})
+    def test_get_runtime_from_python_version_newer_version_when_in_docker(self):
+        major, newest_minor = max(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(newest_minor + 1)):
+            self.assertEqual(get_runtime_from_python_version(), f"python{major}.{newest_minor + 1}")
+
+    @mock.patch.dict(os.environ, {"ZAPPA_RUNNING_IN_DOCKER": "True"})
+    def test_get_runtime_from_python_version_no_longer_supported_when_in_docker(self):
+        _, oldest_minor = min(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(oldest_minor - 1)):
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                get_runtime_from_python_version()
+
+    def test_load_settings_runtime_defaults_to_python_version(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "ttt888"
+        zappa_cli.load_settings("test_settings.json")
+        self.assertEqual(zappa_cli.runtime, get_runtime_from_python_version())
+
+    def test_get_runtime_from_python_version_no_longer_supported(self):
+        _, oldest_minor = min(SUPPORTED_VERSIONS)
+        with mock.patch("sys.version_info", get_sys_versioninfo(oldest_minor - 1)):
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                get_runtime_from_python_version()
+
     def test_wsgi_query_string_unquoted(self):
         event = {
             "body": None,
@@ -5463,6 +5775,497 @@ class TestUploadToS3ErrorHandling(unittest.TestCase):
         with self.assertRaises(botocore.exceptions.ClientError):
             z.upload_to_s3("/tmp/fake.zip", "my-bucket")
         z.s3_client.create_bucket.assert_not_called()
+
+
+class TestUpdateCognito(unittest.TestCase):
+    """Tests for Zappa.update_cognito LambdaConfig merging (#1494)"""
+
+    def _make_zappa(self, user_pool_description):
+        z = Zappa(aws_region="us-east-1", load_credentials=False)
+        z.cognito_client = mock.MagicMock()
+        z.cognito_client.meta.service_model = botocore.session.get_session().get_service_model("cognito-idp")
+        z.cognito_client.describe_user_pool.return_value = {"UserPool": user_pool_description}
+        z.cognito_client.update_user_pool.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        z.sts_client = mock.MagicMock()
+        z.sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
+        z.lambda_client = mock.MagicMock()
+        z.lambda_client.add_permission.return_value = {"ResponseMetadata": {"HTTPStatusCode": 201}}
+        return z
+
+    def test_update_cognito_merges_new_trigger_with_existing_lambda_config(self):
+        existing_arn = "arn:aws:lambda:us-east-1:123456789012:function:existing-pre-signup"
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        existing_lambda_config = {"PreSignUp": existing_arn}
+        z = self._make_zappa(
+            {
+                "LambdaConfig": existing_lambda_config,
+                "Policies": {"PasswordPolicy": {"MinimumLength": 8}},
+                "AdminCreateUserConfig": {"UnusedAccountValidityDays": 7},
+            }
+        )
+
+        with self.assertLogs("zappa.core", level="DEBUG") as cm:
+            z.update_cognito("my-lambda", "us-east-1_PoolId", ["PostConfirmation"], new_arn)
+
+        self.assertTrue(any("LambdaConfig:" in line for line in cm.output))
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={"PreSignUp": existing_arn, "PostConfirmation": new_arn},
+            Policies={"PasswordPolicy": {"MinimumLength": 8, "TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+        self.assertEqual(existing_lambda_config, {"PreSignUp": existing_arn})
+        z.lambda_client.add_permission.assert_called_once()
+        perm_kwargs = z.lambda_client.add_permission.call_args.kwargs
+        self.assertEqual(perm_kwargs["FunctionName"], "my-lambda")
+        self.assertEqual(perm_kwargs["Principal"], "cognito-idp.amazonaws.com")
+        self.assertEqual(perm_kwargs["SourceArn"], "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_PoolId")
+        self.assertEqual(perm_kwargs["SourceAccount"], "123456789012")
+
+    def test_update_cognito_overwrites_existing_trigger_and_preserves_others(self):
+        old_pre_signup_arn = "arn:aws:lambda:us-east-1:123456789012:function:old-pre-signup"
+        custom_msg_arn = "arn:aws:lambda:us-east-1:123456789012:function:custom-message"
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        existing_lambda_config = {"PreSignUp": old_pre_signup_arn, "CustomMessage": custom_msg_arn}
+        z = self._make_zappa(
+            {
+                "LambdaConfig": existing_lambda_config,
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {"UnusedAccountValidityDays": 7},
+            }
+        )
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp", "PostConfirmation"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={
+                "PreSignUp": new_arn,
+                "CustomMessage": custom_msg_arn,
+                "PostConfirmation": new_arn,
+            },
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+        self.assertEqual(
+            existing_lambda_config,
+            {"PreSignUp": old_pre_signup_arn, "CustomMessage": custom_msg_arn},
+        )
+
+    def test_update_cognito_initializes_lambda_config_when_absent_or_empty(self):
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        for extra in ({}, {"LambdaConfig": {}}):
+            user_pool = {
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+                **extra,
+            }
+            z = self._make_zappa(user_pool)
+
+            z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp", "PostConfirmation"], new_arn)
+
+            z.cognito_client.update_user_pool.assert_called_once_with(
+                UserPoolId="us-east-1_PoolId",
+                LambdaConfig={"PreSignUp": new_arn, "PostConfirmation": new_arn},
+                Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                AdminCreateUserConfig={},
+            )
+
+    def test_update_cognito_keeps_pool_settings_outside_the_old_attribute_list(self):
+        # UpdateUserPool resets every attribute left out of the request (#1496).
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        kept = {
+            "DeletionProtection": "ACTIVE",
+            "AccountRecoverySetting": {"RecoveryMechanisms": [{"Priority": 1, "Name": "admin_only"}]},
+            "UserAttributeUpdateSettings": {"AttributesRequireVerificationBeforeUpdate": ["email"]},
+            "UserPoolAddOns": {"AdvancedSecurityMode": "ENFORCED"},
+            "UserPoolTier": "PLUS",
+        }
+        z = self._make_zappa(
+            {
+                "Id": "us-east-1_PoolId",
+                "Name": "my-pool",
+                "Arn": "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_PoolId",
+                "EstimatedNumberOfUsers": 3,
+                "SchemaAttributes": [{"Name": "email"}],
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+                **kept,
+            }
+        )
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            PoolName="my-pool",
+            LambdaConfig={"PreSignUp": new_arn},
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+            **kept,
+        )
+
+    def test_update_cognito_skips_pool_name_when_botocore_model_lacks_it(self):
+        new_arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+        z = self._make_zappa(
+            {
+                "Id": "us-east-1_PoolId",
+                "Name": "my-pool",
+                "Policies": {"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+                "AdminCreateUserConfig": {},
+            }
+        )
+        old_members = {
+            k: v
+            for k, v in z.cognito_client.meta.service_model.operation_model("UpdateUserPool").input_shape.members.items()
+            if k != "PoolName"
+        }
+        old_model = mock.MagicMock()
+        old_model.operation_model.return_value.input_shape.members = old_members
+        z.cognito_client.meta.service_model = old_model
+
+        z.update_cognito("my-lambda", "us-east-1_PoolId", ["PreSignUp"], new_arn)
+
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            LambdaConfig={"PreSignUp": new_arn},
+            Policies={"PasswordPolicy": {"TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+
+
+class TestUpdateCognitoTriggers(unittest.TestCase):
+    """Tests for ZappaCLI.update_cognito_triggers LambdaConfig keys (#1511)"""
+
+    arn = "arn:aws:lambda:us-east-1:123456789012:function:my-lambda"
+
+    def _make_cli(self, sources):
+        zappa_cli = ZappaCLI()
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.lambda_name = "my-lambda"
+        zappa_cli.lambda_arn = self.arn
+        zappa_cli.cognito = {
+            "user_pool": "us-east-1_PoolId",
+            "triggers": [{"source": source, "function": "app.handler"} for source in sources],
+        }
+        return zappa_cli
+
+    def test_token_generation_sources_use_pre_token_generation_key(self):
+        zappa_cli = self._make_cli(["TokenGeneration_HostedAuth", "TokenGeneration_RefreshTokens", "PreSignUp_SignUp"])
+
+        zappa_cli.update_cognito_triggers()
+
+        zappa_cli.zappa.update_cognito.assert_called_once_with(
+            "my-lambda", "us-east-1_PoolId", {"PreTokenGeneration", "PreSignUp"}, self.arn
+        )
+
+    def test_custom_sender_sources_are_refused(self):
+        for source in ("CustomEmailSender_SignUp", "CustomSMSSender_ResendCode"):
+            zappa_cli = self._make_cli(["PreSignUp_SignUp", source])
+
+            with self.assertRaises(ClickException) as cm:
+                zappa_cli.update_cognito_triggers()
+
+            self.assertIn(source, cm.exception.message)
+            zappa_cli.zappa.update_cognito.assert_not_called()
+
+
+@contextmanager
+def cli_session(tty=True, stdin=None, **env):
+    """
+    Run the block with a controlled stdin and with only the given CI / ZAPPA_NONINTERACTIVE values set.
+    """
+    if stdin is None:
+        stdin = mock.MagicMock()
+        stdin.isatty.return_value = tty
+    with mock.patch.dict(os.environ, env), mock.patch.object(sys, "stdin", stdin):
+        for key in ("CI", NONINTERACTIVE_ENV_VAR):
+            if key not in env:
+                os.environ.pop(key, None)
+        yield
+
+
+class TestNonInteractive(unittest.TestCase):
+    """Non-interactive mode, the shared --yes flag, and prompt routing (#1516)"""
+
+    def test_is_interactive_with_tty_and_clean_env(self):
+        with cli_session(tty=True):
+            self.assertTrue(is_interactive())
+            self.assertIsNone(get_noninteractive_reason())
+
+    def test_is_interactive_false_when_stdin_is_not_a_tty(self):
+        with cli_session(tty=False):
+            self.assertFalse(is_interactive())
+            self.assertEqual(get_noninteractive_reason(), "stdin is not a TTY")
+
+    def test_is_interactive_false_when_stdin_is_closed_or_missing(self):
+        closed_stdin = io.StringIO()
+        closed_stdin.close()
+        with cli_session(stdin=closed_stdin):
+            self.assertFalse(is_interactive())
+        with cli_session(), mock.patch.object(sys, "stdin", None):
+            self.assertFalse(is_interactive())
+
+    def test_is_interactive_false_when_zappa_noninteractive_is_truthy(self):
+        for value in ("1", "true", "TRUE", "yes"):
+            with cli_session(tty=True, ZAPPA_NONINTERACTIVE=value):
+                self.assertFalse(is_interactive(), value)
+                self.assertEqual(get_noninteractive_reason(), "ZAPPA_NONINTERACTIVE is set")
+
+    def test_is_interactive_ignores_falsy_zappa_noninteractive(self):
+        for value in ("", "0", "false", "no"):
+            with cli_session(tty=True, ZAPPA_NONINTERACTIVE=value):
+                self.assertTrue(is_interactive(), value)
+
+    def test_is_interactive_false_when_ci_is_set(self):
+        for value in ("true", "1", "yes", "woodpecker"):
+            with cli_session(tty=True, CI=value):
+                self.assertFalse(is_interactive(), value)
+                self.assertEqual(get_noninteractive_reason(), "CI is set")
+
+    def test_is_interactive_ignores_falsy_ci(self):
+        for value in ("", "0", "false", "FALSE", "no"):
+            with cli_session(tty=True, CI=value):
+                self.assertTrue(is_interactive(), value)
+
+    # undeploy
+
+    def _undeploy_cli(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "ttt888"
+        with mock.patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-east-1"}):
+            zappa_cli.load_settings("test_settings.json")
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.use_alb = False
+        zappa_cli.use_apigateway = False
+        return zappa_cli
+
+    def test_undeploy_interactive_prompts_and_proceeds_on_yes(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="y") as mock_input:
+            zappa_cli.undeploy()
+        mock_input.assert_called_once_with("Are you sure you want to undeploy? [y/n] ")
+        zappa_cli.zappa.delete_lambda_function.assert_called_once()
+
+    def test_undeploy_interactive_stops_on_no(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="n"):
+            zappa_cli.undeploy()
+        zappa_cli.zappa.delete_lambda_function.assert_not_called()
+
+    def test_undeploy_yes_skips_prompt_when_non_interactive(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            zappa_cli.undeploy(no_confirm=True)
+        mock_input.assert_not_called()
+        zappa_cli.zappa.delete_lambda_function.assert_called_once()
+
+    def test_undeploy_non_interactive_without_yes_raises(self):
+        zappa_cli = self._undeploy_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.undeploy()
+        self.assertEqual(
+            ctx.exception.message,
+            "undeploy needs confirmation: re-run with --yes (non-interactive session detected: stdin is not a TTY)",
+        )
+        mock_input.assert_not_called()
+        zappa_cli.zappa.delete_lambda_function.assert_not_called()
+
+    def test_undeploy_with_closed_stdin_raises_instead_of_eof(self):
+        zappa_cli = self._undeploy_cli()
+        closed_stdin = io.StringIO()
+        closed_stdin.close()
+        with cli_session(stdin=closed_stdin):
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.undeploy()
+        self.assertIn("--yes", ctx.exception.message)
+
+    # certify
+
+    def _certify_cli(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.domain = "test.example.com"
+        zappa_cli.zappa = mock.MagicMock()
+        zappa_cli.zappa.get_lambda_function_versions.return_value = []
+        return zappa_cli
+
+    def test_certify_interactive_prompts_and_proceeds_on_yes(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="y") as mock_input:
+            # Proceeding reaches the deployment check, which fails for an undeployed app.
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=False)
+        mock_input.assert_called_once_with("Are you sure you want to certify? [y/n] ")
+        self.assertIn("isn't deployed yet", ctx.exception.message)
+
+    def test_certify_interactive_stops_on_no(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="n"):
+            zappa_cli.certify(no_confirm=False)
+        zappa_cli.zappa.get_lambda_function_versions.assert_not_called()
+
+    def test_certify_yes_skips_prompt_when_non_interactive(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=True)
+        mock_input.assert_not_called()
+        self.assertIn("isn't deployed yet", ctx.exception.message)
+
+    def test_certify_non_interactive_without_yes_raises(self):
+        zappa_cli = self._certify_cli()
+        with cli_session(tty=True, CI="true"), mock.patch("builtins.input") as mock_input:
+            with self.assertRaises(ClickException) as ctx:
+                zappa_cli.certify(no_confirm=False)
+        self.assertEqual(
+            ctx.exception.message,
+            "certify needs confirmation: re-run with --yes (non-interactive session detected: CI is set)",
+        )
+        mock_input.assert_not_called()
+        zappa_cli.zappa.get_lambda_function_versions.assert_not_called()
+
+    # init
+
+    def test_init_non_interactive_raises_with_settings_alternative(self):
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            try:
+                os.chdir(tempdir)
+                zappa_cli = ZappaCLI()
+                with cli_session(tty=True, ZAPPA_NONINTERACTIVE="1"), mock.patch(
+                    "zappa.cli.ZappaCLI._get_init_env"
+                ) as mock_get_env:
+                    with self.assertRaises(ClickException) as ctx:
+                        zappa_cli.init()
+                mock_get_env.assert_not_called()
+                self.assertIn("zappa settings --stage dev --config app_function=app.app", ctx.exception.message)
+                self.assertIn("ZAPPA_NONINTERACTIVE is set", ctx.exception.message)
+                self.assertFalse(Path("zappa_settings.json").exists())
+            finally:
+                os.chdir(current_dir)
+
+    def test_handle_init_non_interactive_exits_with_click_error(self):
+        current_dir = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zappa_test") as tempdir:
+            try:
+                os.chdir(tempdir)
+                zappa_cli = ZappaCLI()
+                with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+                    with self.assertRaises(SystemExit) as ctx:
+                        zappa_cli.handle(["init", "--yes"])
+                self.assertEqual(ctx.exception.code, 1)
+                mock_input.assert_not_called()
+            finally:
+                os.chdir(current_dir)
+
+    def test_init_prompts_non_interactive_raise_with_settings_alternative(self):
+        zappa_cli = ZappaCLI()
+        prompt_calls = [
+            zappa_cli._get_init_env,
+            partial(zappa_cli._get_init_profile, "default", {"default": {}, "other": {}}, ["default", "other"]),
+            partial(zappa_cli._get_init_bucket, "zappa-default"),
+            partial(zappa_cli._get_init_django_settings, ["proj.settings"]),
+            partial(zappa_cli._get_init_django_settings, []),
+            partial(zappa_cli._get_init_app_function, ["app.app"]),
+            partial(zappa_cli._get_init_app_function, []),
+            zappa_cli._get_init_global_settings,
+            zappa_cli._get_init_confirm,
+        ]
+        with cli_session(tty=False), mock.patch("builtins.input") as mock_input:
+            for prompt_call in prompt_calls:
+                with self.assertRaises(ClickException) as ctx:
+                    prompt_call()
+                self.assertIn("zappa settings --stage", ctx.exception.message)
+        mock_input.assert_not_called()
+
+    def test_init_prompts_interactive_keep_prompt_text(self):
+        zappa_cli = ZappaCLI()
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="") as mock_input:
+            self.assertEqual(zappa_cli._get_init_env(), "dev")
+            mock_input.assert_called_with("What do you want to call this environment (default 'dev'): ")
+            self.assertEqual(zappa_cli._get_init_bucket("zappa-default"), "zappa-default")
+            mock_input.assert_called_with("What do you want to call your bucket? (default 'zappa-default'): ")
+            self.assertEqual(zappa_cli._get_init_app_function(["app.app"]), "app.app")
+            mock_input.assert_called_with("Where is your app's function? (default 'app.app'): ")
+            self.assertEqual(zappa_cli._get_init_confirm(), "yes")
+        with cli_session(tty=True), mock.patch("builtins.input", return_value="p"):
+            self.assertEqual(zappa_cli._get_init_global_settings(), ("p", True))
+
+    def test_init_confirm_yes_skips_prompt(self):
+        zappa_cli = ZappaCLI()
+        zappa_cli.vargs = {"yes": True}
+        with cli_session(tty=True), mock.patch("builtins.input") as mock_input:
+            self.assertEqual(zappa_cli._get_init_confirm(), "yes")
+        mock_input.assert_not_called()
+
+    # argument parsing and handle()
+
+    def _handle_without_settings(self, argv, tty=False):
+        """
+        Run handle() with settings loading and dispatch mocked out.
+        """
+        zappa_cli = ZappaCLI()
+
+        def load_settings_file(*_args, **_kwargs):
+            zappa_cli.zappa_settings = {"dev": {}}
+
+        with cli_session(tty=tty), mock.patch.object(
+            zappa_cli, "load_settings_file", side_effect=load_settings_file
+        ), mock.patch.object(zappa_cli, "dispatch_command") as mock_dispatch, mock.patch.object(
+            zappa_cli, "check_for_update"
+        ) as mock_check_for_update:
+            zappa_cli.handle(argv)
+        return zappa_cli, mock_dispatch, mock_check_for_update
+
+    def test_yes_is_accepted_by_stage_commands(self):
+        for command in ("deploy", "update", "undeploy", "certify", "status", "rollback", "tail", "package"):
+            for flag in ("--yes", "-y"):
+                zappa_cli, mock_dispatch, _ = self._handle_without_settings([command, "dev", flag])
+                self.assertTrue(zappa_cli.vargs["yes"], command)
+                mock_dispatch.assert_called_once_with(command, "dev")
+
+    def test_yes_defaults_to_false(self):
+        zappa_cli, _, _ = self._handle_without_settings(["deploy", "dev"])
+        self.assertFalse(zappa_cli.vargs["yes"])
+
+    def test_non_interactive_skips_update_check_and_disables_progress(self):
+        zappa_cli, _, mock_check_for_update = self._handle_without_settings(["deploy", "dev"], tty=False)
+        mock_check_for_update.assert_not_called()
+        self.assertTrue(zappa_cli.disable_progress)
+
+    def test_interactive_runs_update_check_and_keeps_progress(self):
+        zappa_cli, _, mock_check_for_update = self._handle_without_settings(["deploy", "dev"], tty=True)
+        mock_check_for_update.assert_called_once()
+        self.assertFalse(zappa_cli.disable_progress)
+
+    def test_dispatch_passes_yes_to_undeploy_and_certify(self):
+        for argv, method, expected in (
+            (["undeploy", "dev", "--yes"], "undeploy", {"no_confirm": True, "remove_logs": False}),
+            (["undeploy", "dev"], "undeploy", {"no_confirm": False, "remove_logs": False}),
+            (["certify", "dev", "-y"], "certify", {"no_confirm": True, "manual": False}),
+            (["certify", "dev"], "certify", {"no_confirm": False, "manual": False}),
+        ):
+            zappa_cli = ZappaCLI()
+
+            def load_settings_file(*_args, **_kwargs):
+                zappa_cli.zappa_settings = {"dev": {}}
+
+            with cli_session(tty=False), mock.patch.object(
+                zappa_cli, "load_settings_file", side_effect=load_settings_file
+            ), mock.patch.object(zappa_cli, "load_settings"), mock.patch.object(zappa_cli, "callback"), mock.patch.object(
+                zappa_cli, method
+            ) as mock_method:
+                zappa_cli.handle(argv)
+            mock_method.assert_called_once_with(**expected)
+
+    def test_zappa_noninteractive_is_not_a_stage_setting(self):
+        zappa_cli = ZappaCLI()
+        with mock.patch.dict(os.environ, {NONINTERACTIVE_ENV_VAR: "1", "ZAPPA_MEMORY_SIZE": "512"}):
+            config = zappa_cli._get_config_from_environment_and_args()
+        self.assertEqual(config["memory_size"], 512)
+        self.assertNotIn("noninteractive", config)
 
 
 class TestKeepWarmDeprecation(unittest.TestCase):

@@ -44,8 +44,13 @@ from .core import (
     SNAPSTART_LAMBDA_ALIAS,
     Zappa,
 )
+from .settings_checks import (
+    check_load_settings_rules,
+    check_stage,
+    normalize_efs_config,
+)
+from .settings_schema import SettingsProblem, check_stage_settings
 from .utilities import (
-    DEFAULT_EFS_MOUNT_POINT,
     check_new_version_available,
     detect_django_settings,
     detect_flask_apps,
@@ -77,6 +82,22 @@ BOTO3_CONFIG_DOCS_URL = "https://boto3.readthedocs.io/en/latest/guide/quickstart
 DEFAULT_APP_FUNCTION = "app.app"
 DEFAULT_EXCLUDES = ["boto3", "dateutil", "botocore", "s3transfer", "concurrent"]
 DEFAULT_NUM_RETAINED_VERSIONS = 5
+# Cognito trigger source prefixes whose LambdaConfig key has a different name.
+COGNITO_LAMBDA_CONFIG_KEYS = {"TokenGeneration": "PreTokenGeneration"}
+# LambdaConfig keys that take a {"LambdaVersion", "LambdaArn"} structure and a KMSKeyID.
+COGNITO_UNSUPPORTED_TRIGGERS = ("CustomEmailSender", "CustomSMSSender")
+
+# Non-interactive mode (CI, coding agents, piped stdin): prompts fail fast instead of blocking.
+NONINTERACTIVE_ENV_VAR = "ZAPPA_NONINTERACTIVE"
+TRUTHY_ENV_VALUES = ("1", "true", "yes")
+FALSY_ENV_VALUES = ("", "0", "false", "no")
+# ZAPPA_* environment variables that control the CLI and are not stage settings.
+CLI_CONTROL_ENV_VARS = (NONINTERACTIVE_ENV_VAR,)
+YES_HELP = "Auto-confirm prompts."
+INIT_NONINTERACTIVE_HINT = (
+    "init needs an interactive terminal: generate the settings file instead with "
+    "`zappa settings --stage dev --config app_function=app.app --config s3_bucket=<bucket> > zappa_settings.json`"
+)
 
 
 ##
@@ -118,6 +139,7 @@ class ZappaCLI:
     settings_file = None
     zip_path = None
     handler_path = None
+    package_only = False
     vpc_config = None
     efs_config = None  # List of EFS configurations
     memory_size = None
@@ -208,6 +230,19 @@ class ZappaCLI:
     def _get_slim_handler_archive_name(self):
         return "{0!s}_{1!s}_current_project.tar.gz".format(self.api_stage, self.project_name)
 
+    def _get_slim_handler_versioned_archives(self):
+        """
+        Return (key, size) for the per-deploy slim_handler project archives
+        kept on S3 for this function, oldest first. See issue #1383.
+        """
+        pattern = re.compile(r"^{0}-(\d+)\.tar\.gz$".format(re.escape(self.lambda_name)))
+        archives = []
+        for key, size in self.zappa.list_s3_keys(self.s3_bucket_name, prefix=self.lambda_name + "-"):
+            match = pattern.match(key)
+            if match:
+                archives.append((int(match.group(1)), key, size))
+        return [(key, size) for _, key, size in sorted(archives)]
+
     def _check_docker_settings_conflicts(self):
         conflicts = [key for key in self.DOCKER_INCOMPATIBLE_SETTINGS if self.stage_config.get(key)]
         if conflicts:
@@ -257,6 +292,7 @@ class ZappaCLI:
         # https://github.com/Miserlou/Zappa/issues/891
         group.add_argument("--disable_progress", action="store_true", help="Disable progress bars.")
         group.add_argument("--no_venv", action="store_true", help="Skip venv check.")
+        group.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
         group.add_argument(
             "--create-settings",
             action="store_true",
@@ -273,7 +309,6 @@ class ZappaCLI:
             action="store_true",
             help=("Gets new Let's Encrypt certificates, but prints them to console." "Does not update API Gateway domains."),
         )
-        cert_parser.add_argument("-y", "--yes", action="store_true", help="Auto confirm yes.")
 
         ##
         # Deploy
@@ -293,7 +328,8 @@ class ZappaCLI:
         ##
         # Init
         ##
-        subparsers.add_parser("init", help="Initialize Zappa app.")
+        init_parser = subparsers.add_parser("init", help="Initialize Zappa app.")
+        init_parser.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
 
         ##
         # Settings
@@ -305,6 +341,7 @@ class ZappaCLI:
             "--config", action="append", help="Configuration setting in format key=value (e.g., --config binary_support=false)"
         )
         settings_parser.add_argument("--stage", default="dev", help="Stage environment name (default: dev)")
+        settings_parser.add_argument("-y", "--yes", action="store_true", help=YES_HELP)
 
         ##
         # Package
@@ -467,7 +504,6 @@ class ZappaCLI:
             action="store_true",
             help=("Removes log groups of api gateway and lambda task" " during the undeployment."),
         )
-        undeploy_parser.add_argument("-y", "--yes", action="store_true", help="Auto confirm yes.")
 
         ##
         # Unschedule
@@ -492,6 +528,15 @@ class ZappaCLI:
             "-d",
             "--docker-image-uri",
             help="Update Lambda with a specific docker image hosted in AWS Elastic Container Registry",
+        )
+
+        ##
+        # Validate
+        ##
+        subparsers.add_parser(
+            "validate",
+            parents=[env_parser],
+            help="Check Zappa settings offline (no AWS calls). Exits 1 on errors.",
         )
 
         ##
@@ -556,7 +601,9 @@ class ZappaCLI:
 
         self.command = args.command
 
-        self.disable_progress = self.vargs.get("disable_progress")
+        # Progress bars and the PyPI update check only help a person watching a terminal.
+        interactive = is_interactive()
+        self.disable_progress = self.vargs.get("disable_progress") or not interactive
         if self.vargs.get("quiet"):
             self.silence()
 
@@ -564,15 +611,23 @@ class ZappaCLI:
         # (Settings-based interactions will fail
         # before a project has been initialized.)
         if self.command == "init":
-            self.init()
+            try:
+                self.init()
+            except ClickException as e:
+                e.show()
+                sys.exit(e.exit_code)
             return
 
         if self.command == "settings":
             self.settings()
             return
 
+        # Offline: runs before the update check and before any boto3 session is created.
+        if self.command == "validate":
+            sys.exit(self.validate())
+
         # Make sure there isn't a new version available
-        if not self.vargs.get("json"):
+        if not self.vargs.get("json") and interactive:
             self.check_for_update()
 
         # Load and Validate Settings File
@@ -764,6 +819,9 @@ class ZappaCLI:
 
         # force not to delete the local zip
         self.override_stage_config_setting("delete_local_zip", False)
+        # A packaged slim handler keeps pointing at the shared
+        # _current_project.tar.gz key, since `package` doesn't upload anything.
+        self.package_only = True
         # Execute the prebuild script
         if self.prebuild_script:
             self.execute_prebuild_script()
@@ -779,6 +837,14 @@ class ZappaCLI:
             + size
             + ")"
         )
+        if self.stage_config.get("slim_handler", False):
+            click.echo(
+                "The slim handler loads its project from "
+                + click.style(
+                    "s3://{0}/{1}".format(self.s3_bucket_name, self._get_slim_handler_archive_name()),
+                    bold=True,
+                )
+            )
 
     def template(self, lambda_arn, role_arn, output=None, json=False):
         """
@@ -975,6 +1041,9 @@ class ZappaCLI:
 
         # Schedule events for this deployment
         self.schedule()
+
+        # Attach the function to any cognito pool, after schedule as in update
+        self.update_cognito_triggers()
 
         endpoint_url = ""
         deployment_string = click.style("Deployment complete", fg="green", bold=True) + "!"
@@ -1367,12 +1436,15 @@ class ZappaCLI:
 
         print("Rolling back..")
 
-        self.zappa.rollback_lambda_function_version(
-            self.lambda_name,
-            versions_back=revision,
-            snap_start=self.snap_start,
-            provisioned_concurrency=self.provisioned_concurrency,
-        )
+        try:
+            self.zappa.rollback_lambda_function_version(
+                self.lambda_name,
+                versions_back=revision,
+                snap_start=self.snap_start,
+                provisioned_concurrency=self.provisioned_concurrency,
+            )
+        except ValueError as e:
+            raise ClickException(str(e))
         print("Done!")
 
     def tail(
@@ -1423,10 +1495,8 @@ class ZappaCLI:
         Tear down an existing deployment.
         """
 
-        if not no_confirm:  # pragma: no cover
-            confirm = input("Are you sure you want to undeploy? [y/n] ")
-            if confirm != "y":
-                return
+        if not self._confirm("undeploy", "Are you sure you want to undeploy? [y/n] ", auto_confirm=no_confirm):
+            return
 
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
@@ -1457,6 +1527,8 @@ class ZappaCLI:
             current_project_name = self._get_slim_handler_archive_name()
             click.echo("Removing slim_handler project archive from S3: " + click.style(current_project_name, bold=True))
             self.zappa.remove_from_s3(current_project_name, self.s3_bucket_name)
+            for archive, _ in self._get_slim_handler_versioned_archives():
+                self.zappa.remove_from_s3(archive, self.s3_bucket_name)
 
         # Delete auto-created EFS resources
         # Check if any EFS entries were auto-created (no Arn in original config)
@@ -1487,7 +1559,14 @@ class ZappaCLI:
             triggers = self.cognito.get("triggers", [])
             lambda_configs = set()
             for trigger in triggers:
-                lambda_configs.add(trigger["source"].split("_")[0])
+                prefix = trigger["source"].split("_")[0]
+                if prefix in COGNITO_UNSUPPORTED_TRIGGERS:
+                    raise ClickException(
+                        f"Cognito trigger source {trigger['source']!r} is not supported: "
+                        f"the user pool's {prefix} trigger needs a KMS key, which Zappa does not configure."
+                    )
+                # A trigger source starts with its LambdaConfig key, except TokenGeneration_*.
+                lambda_configs.add(COGNITO_LAMBDA_CONFIG_KEYS.get(prefix, prefix))
             self.zappa.update_cognito(self.lambda_name, user_pool, lambda_configs, self.lambda_arn)
 
     def schedule(self):
@@ -1927,6 +2006,33 @@ class ZappaCLI:
         else:
             return True
 
+    def _require_interactive(self, fallback: str) -> None:
+        """
+        Raise instead of blocking on stdin when nobody can answer a prompt.
+        `fallback` tells the user what to run instead.
+        """
+        reason = get_noninteractive_reason()
+        if reason:
+            raise ClickException(f"{fallback} (non-interactive session detected: {reason})")
+
+    def _prompt(self, message: str, fallback: str) -> str:
+        """
+        Read one answer from stdin; every CLI prompt goes through here.
+        """
+        self._require_interactive(fallback)
+        return input(message)
+
+    def _confirm(self, command: str, message: str, auto_confirm: bool = False) -> bool:
+        """
+        Ask a [y/n] question. `auto_confirm` (--yes) answers yes without asking.
+        """
+        if auto_confirm:
+            return True
+        return self._prompt(message, f"{command} needs confirmation: re-run with --yes") == "y"
+
+    def _init_prompt(self, message: str) -> str:
+        return self._prompt(message, INIT_NONINTERACTIVE_HINT)
+
     def _get_init_env(self) -> str:
         # Create Env
         while True:
@@ -1939,7 +2045,7 @@ class ZappaCLI:
                 + click.style("production", bold=True)
                 + "'."
             )
-            env = input("What do you want to call this environment (default 'dev'): ") or "dev"
+            env = self._init_prompt("What do you want to call this environment (default 'dev'): ") or "dev"
             try:
                 self.check_stage_name(env)
                 break
@@ -1950,7 +2056,7 @@ class ZappaCLI:
     def _get_init_profile(self, default_profile: str, profiles: dict, profile_names: list) -> tuple[str, dict]:
         while True:
             profile_name = (
-                input(
+                self._init_prompt(
                     "We found the following profiles: {}, and {}. "
                     "Which would you like us to use? (default '{}'): ".format(
                         ", ".join(profile_names[:-1]),
@@ -1969,7 +2075,9 @@ class ZappaCLI:
 
     def _get_init_bucket(self, default_bucket: str) -> str:
         while True:
-            bucket = input("What do you want to call your bucket? (default '%s'): " % default_bucket) or default_bucket
+            bucket = (
+                self._init_prompt("What do you want to call your bucket? (default '%s'): " % default_bucket) or default_bucket
+            )
 
             if is_valid_bucket_name(bucket):
                 break
@@ -2005,10 +2113,12 @@ class ZappaCLI:
                         bold=True,
                     )
                 )
-                django_settings = input("Where are your project's settings? (default '%s'): " % matches[0]) or matches[0]
+                django_settings = (
+                    self._init_prompt("Where are your project's settings? (default '%s'): " % matches[0]) or matches[0]
+                )
             else:
                 click.echo("(This will likely be something like 'your_project.settings')")
-                django_settings = input("Where are your project's settings?: ")
+                django_settings = self._init_prompt("Where are your project's settings?: ")
         return django_settings  # type: ignore
 
     def _get_init_app_function(self, matches: list[str]) -> str:  # type: ignore
@@ -2023,15 +2133,15 @@ class ZappaCLI:
                         bold=True,
                     )
                 )
-                app_function = input("Where is your app's function? (default '%s'): " % matches[0]) or matches[0]
+                app_function = self._init_prompt("Where is your app's function? (default '%s'): " % matches[0]) or matches[0]
             else:
-                app_function = input("Where is your app's function?: ")
+                app_function = self._init_prompt("Where is your app's function?: ")
         return app_function  # type: ignore
 
     def _get_init_global_settings(self) -> tuple[str, bool]:
         global_deployment = False
         while True:
-            global_type = input(
+            global_type = self._init_prompt(
                 "Would you like to deploy this application "
                 + click.style("globally", bold=True)
                 + "? (default 'n') [y/n/(p)rimary]: "
@@ -2047,7 +2157,12 @@ class ZappaCLI:
         return global_type, global_deployment
 
     def _get_init_confirm(self) -> str:
-        confirm = input("\nDoes this look " + click.style("okay", bold=True, fg="green") + "? (default 'y') [y/n]: ") or "yes"
+        if self.vargs and self.vargs.get("yes"):
+            return "yes"
+        confirm = (
+            self._init_prompt("\nDoes this look " + click.style("okay", bold=True, fg="green") + "? (default 'y') [y/n]: ")
+            or "yes"
+        )
         return confirm
 
     def init(self, settings_file: str = "zappa_settings.json"):
@@ -2066,6 +2181,9 @@ class ZappaCLI:
             raise ClickException(
                 "This project already has a " + click.style("{0!s} file".format(settings_file), fg="red", bold=True) + "!"
             )
+
+        # Fail before the first question when nobody can answer it.
+        self._require_interactive(INIT_NONINTERACTIVE_HINT)
 
         # Explain system.
         click.echo(
@@ -2315,7 +2433,7 @@ class ZappaCLI:
 
         # Read environment variables with specified prefix
         for key, value in os.environ.items():
-            if key.startswith(env_prefix):
+            if key.startswith(env_prefix) and key not in CLI_CONTROL_ENV_VARS:
                 config_key = key[len(env_prefix) :].lower()  # Remove prefix and convert to lowercase
                 config[config_key] = self._parse_config_value(value)
 
@@ -2397,6 +2515,93 @@ class ZappaCLI:
 
         return 0
 
+    def _collect_validation_problems(self) -> List[SettingsProblem]:
+        """
+        Load the settings file and run every offline check for the requested stage(s).
+        Makes no AWS calls; loading problems are returned as errors rather than raised.
+        """
+        vargs = self.vargs or {}
+        requested_stage = self.stage_env or ""
+        settings_file = vargs.get("settings_file")
+        if settings_file and not os.path.isfile(settings_file):
+            return [SettingsProblem(requested_stage, "settings_file", "error", f"Settings file '{settings_file}' not found.")]
+        try:
+            self.load_settings_file(settings_file)
+        except (ClickException, ValueError) as e:
+            message = e.format_message() if isinstance(e, ClickException) else str(e)
+            return [SettingsProblem(requested_stage, "settings_file", "error", message)]
+        if not isinstance(self.zappa_settings, dict):
+            return [
+                SettingsProblem(requested_stage, "settings_file", "error", "Settings must map stage names to stage settings.")
+            ]
+
+        if vargs.get("all"):
+            stages = list(self.zappa_settings.keys())
+        elif self.stage_env:
+            stages = [self.stage_env]
+        elif len(self.zappa_settings) == 1:
+            stages = list(self.zappa_settings.keys())
+        else:
+            return [SettingsProblem("", "stage", "error", "Please supply a stage to validate, or use --all.")]
+
+        problems: List[SettingsProblem] = []
+        project_dir = os.getcwd()
+        for stage in stages:
+            if stage not in self.zappa_settings:
+                problems.append(
+                    SettingsProblem(
+                        stage, "stage", "error", "Please define stage '{0!s}' in your Zappa settings.".format(stage)
+                    )
+                )
+                continue
+            if not isinstance(self.zappa_settings[stage], dict):
+                problems.append(SettingsProblem(stage, "stage", "error", "Stage settings must be an object."))
+                continue
+            self.api_stage = stage
+            try:
+                stage_config = self.stage_config  # resolves `extends`
+            except (ClickException, RuntimeError) as e:
+                message = e.format_message() if isinstance(e, ClickException) else str(e)
+                problems.append(SettingsProblem(stage, "extends", "error", message))
+                continue
+            problems.extend(check_stage(stage, stage_config, project_dir))
+        return problems
+
+    def validate(self) -> int:
+        """
+        Check settings offline (no AWS credentials or calls) and report every problem.
+        Returns the exit code: 0 when there are no errors (warnings allowed), 1 otherwise.
+        """
+        problems = self._collect_validation_problems()
+        errors = [p for p in problems if p.level == "error"]
+        warnings = [p for p in problems if p.level == "warning"]
+
+        if (self.vargs or {}).get("json"):
+
+            def as_dict(problem: SettingsProblem) -> dict:
+                return {"stage": problem.stage, "key": problem.key, "message": problem.message, "hint": problem.hint}
+
+            result = {
+                "valid": not errors,
+                "errors": [as_dict(p) for p in errors],
+                "warnings": [as_dict(p) for p in warnings],
+            }
+            click.echo(json.dumpsJSON(result, indent=4))
+            return 1 if errors else 0
+
+        for problem in problems:
+            prefix = f"[{problem.stage}] " if problem.stage else ""
+            hint = f" ({problem.hint})" if problem.hint else ""
+            color = "red" if problem.level == "error" else "yellow"
+            click.echo(click.style(f"{prefix}{problem.key}: {problem.message}{hint}", fg=color))
+
+        summary = f"{len(errors)} error(s), {len(warnings)} warning(s)."
+        if errors:
+            click.echo(click.style("Settings are invalid: ", fg="red", bold=True) + summary)
+            return 1
+        click.echo(click.style("Settings are valid: ", fg="green", bold=True) + summary)
+        return 0
+
     def certify(self, no_confirm=True, manual=False):
         """
         Register or update a domain certificate for this env.
@@ -2407,10 +2612,8 @@ class ZappaCLI:
                 "Can't certify a domain without " + click.style("domain", fg="red", bold=True) + " configured!"
             )
 
-        if not no_confirm:  # pragma: no cover
-            confirm = input("Are you sure you want to certify? [y/n] ")
-            if confirm != "y":
-                return
+        if not self._confirm("certify", "Are you sure you want to certify? [y/n] ", auto_confirm=no_confirm):
+            return
 
         # Make sure this isn't already deployed.
         deployed_versions = self.zappa.get_lambda_function_versions(self.lambda_name)
@@ -2647,6 +2850,19 @@ class ZappaCLI:
             print(e)
             return
 
+    def warn_settings_problems(self):
+        """
+        Print unknown keys and invalid values of the active stage's settings to stderr.
+        Never fails the command.
+        """
+        for problem in check_stage_settings(self.api_stage, self.stage_config):
+            hint = " ({})".format(problem.hint) if problem.hint else ""
+            click.echo(
+                click.style("Warning!", fg="yellow", bold=True)
+                + " Stage '{}': {}{}".format(problem.stage, problem.message, hint),
+                err=True,
+            )
+
     def load_settings(self, settings_file=None, session=None):
         """
         Load the local zappa_settings file.
@@ -2660,6 +2876,8 @@ class ZappaCLI:
         # Make sure that this stage is our settings
         if self.api_stage not in self.zappa_settings.keys():
             raise ClickException("Please define stage '{0!s}' in your Zappa settings.".format(self.api_stage))
+
+        self.warn_settings_problems()
 
         # We need a working title for this project. Use one if supplied, else cwd dirname.
         if "project_name" in self.stage_config:  # pragma: no cover
@@ -2682,48 +2900,16 @@ class ZappaCLI:
         )
         self.vpc_config = self.stage_config.get("vpc_config", {})
 
-        # Load and validate EFS configuration
-        raw_efs_config = self.stage_config.get("efs_config", None)
-        self.efs_config = []
+        # Validate setting values (shared with `zappa validate`); raise on the first error
+        settings_error = next(iter(check_load_settings_rules(self.api_stage, self.stage_config)), None)
+        if settings_error:
+            raise ClickException(settings_error.message)
 
-        if raw_efs_config:
-            if not self.vpc_config:
-                raise ClickException("efs_config requires vpc_config to be set")
-
-            # Normalize configuration to list format
-            if raw_efs_config is True:
-                # Minimal config: efs_config: true -> single mount at default path
-                self.efs_config = [{"LocalMountPath": DEFAULT_EFS_MOUNT_POINT}]
-            elif isinstance(raw_efs_config, dict):
-                # Single dict config -> wrap in list
-                self.efs_config = [raw_efs_config]
-            elif isinstance(raw_efs_config, list):
-                self.efs_config = raw_efs_config
-
-            # Validate each EFS entry
-            mount_paths = set()
-            for idx, efs in enumerate(self.efs_config):
-                # Default LocalMountPath
-                if "LocalMountPath" not in efs:
-                    efs["LocalMountPath"] = DEFAULT_EFS_MOUNT_POINT
-
-                # Validate LocalMountPath format
-                if not efs["LocalMountPath"].startswith("/mnt/"):
-                    raise ClickException(f"efs_config[{idx}] LocalMountPath must start with '/mnt/'")
-
-                # Ensure unique mount paths
-                if efs["LocalMountPath"] in mount_paths:
-                    raise ClickException(f"efs_config[{idx}] LocalMountPath '{efs['LocalMountPath']}' is not unique")
-                mount_paths.add(efs["LocalMountPath"])
+        # Load EFS configuration, normalized to a list of mounts
+        self.efs_config = normalize_efs_config(self.stage_config.get("efs_config", None))
 
         self.memory_size = self.stage_config.get("memory_size", 512)
         self.ephemeral_storage = self.stage_config.get("ephemeral_storage", {"Size": 512})
-
-        # Validate ephemeral storage structure and size
-        if "Size" not in self.ephemeral_storage:
-            raise ClickException("Please provide a valid Size for ephemeral_storage in your Zappa settings.")
-        elif not 512 <= self.ephemeral_storage["Size"] <= 10240:
-            raise ClickException("Please provide a valid ephemeral_storage size between 512 - 10240 in your Zappa settings.")
 
         self.app_function = self.stage_config.get("app_function", None)
         self.app_type = self.stage_config.get("app_type", None)
@@ -2742,13 +2928,6 @@ class ZappaCLI:
         # Default bounds Lambda code-storage and SnapStart snapshot-cache cost; null retains all versions.
         self.num_retained_versions = self.stage_config.get("num_retained_versions", DEFAULT_NUM_RETAINED_VERSIONS)
         self.architecture = self.stage_config.get("architecture", "x86_64")
-        if self.num_retained_versions is not None and type(self.num_retained_versions) is not int:
-            raise ClickException(
-                "Please supply either an integer or null for num_retained_versions in the zappa_settings.json. "
-                "Use null to retain all published versions. Found %s" % type(self.num_retained_versions)
-            )
-        elif type(self.num_retained_versions) is int and self.num_retained_versions < 1:
-            raise ClickException("The value for num_retained_versions in the zappa_settings.json should be greater than 0.")
 
         # Provide legacy support for `use_apigateway`, now `apigateway_enabled`.
         # https://github.com/Miserlou/Zappa/issues/490
@@ -2759,10 +2938,6 @@ class ZappaCLI:
         self.apigateway_description = self.stage_config.get("apigateway_description", None)
         self.apigateway_version = self.stage_config.get("apigateway_version", "v1")
         self.apigateway_lambda_qualifier = self.stage_config.get("apigateway_lambda_qualifier", None)
-        if self.apigateway_lambda_qualifier is not None and not isinstance(self.apigateway_lambda_qualifier, str):
-            raise ClickException(
-                "The 'apigateway_lambda_qualifier' setting must be a string " "(Lambda alias or version), or null."
-            )
 
         self.lambda_handler = self.stage_config.get("lambda_handler", "handler.lambda_handler")
         # DEPRECATED. https://github.com/Miserlou/Zappa/issues/456
@@ -2781,17 +2956,6 @@ class ZappaCLI:
         self.lambda_description = self.stage_config.get("lambda_description", "Zappa Deployment")
         self.lambda_concurrency = self.stage_config.get("lambda_concurrency", None)
         self.provisioned_concurrency = self.stage_config.get("provisioned_concurrency", None)
-        if self.provisioned_concurrency is not None:
-            if (
-                not isinstance(self.provisioned_concurrency, int)
-                or isinstance(self.provisioned_concurrency, bool)
-                or self.provisioned_concurrency < 1
-            ):
-                raise ClickException("The 'provisioned_concurrency' setting must be a positive integer, or null.")
-            if self.lambda_concurrency is not None and self.provisioned_concurrency > self.lambda_concurrency:
-                raise ClickException(
-                    "The 'provisioned_concurrency' setting cannot exceed 'lambda_concurrency' " "(reserved concurrency)."
-                )
         self.environment_variables = self.stage_config.get("environment_variables", {})
         self.aws_environment_variables = self.stage_config.get("aws_environment_variables", {})
         self.check_environment(self.environment_variables)
@@ -2799,11 +2963,6 @@ class ZappaCLI:
         self.runtime = self.stage_config.get("runtime", get_runtime_from_python_version())
         self.aws_kms_key_arn = self.stage_config.get("aws_kms_key_arn", "")
         self.snap_start = self.stage_config.get("snap_start", "None")
-        if self.provisioned_concurrency is not None and self.snap_start and self.snap_start != "None":
-            raise ClickException(
-                "'snap_start' and 'provisioned_concurrency' cannot both be enabled on the same "
-                "function (AWS Lambda does not support SnapStart with provisioned concurrency)."
-            )
         # SnapStart and provisioned concurrency both require invoking a
         # version/alias rather than $LATEST. Zappa manages a dedicated alias
         # for whichever one is enabled (see SNAPSTART_LAMBDA_ALIAS /
@@ -2813,31 +2972,11 @@ class ZappaCLI:
             self.apigateway_lambda_qualifier = SNAPSTART_LAMBDA_ALIAS
         elif self.apigateway_lambda_qualifier is None and self.provisioned_concurrency is not None:
             self.apigateway_lambda_qualifier = PROVISIONED_CONCURRENCY_LAMBDA_ALIAS
-        # Each deploy publishes an extra version to capture SnapStart/PC's
-        # config, one cycle behind the code-only version; the managed alias
-        # still points at the *previous* cycle's extra version when this
-        # cycle's pruning runs. Retaining fewer than 2 versions can delete
-        # the version that alias still references, causing Lambda to reject
-        # the deletion with a ResourceConflictException.
-        if (
-            self.num_retained_versions is not None
-            and self.num_retained_versions < 2
-            and ((self.snap_start and self.snap_start != "None") or self.provisioned_concurrency is not None)
-        ):
-            raise ClickException(
-                "'num_retained_versions' must be null or at least 2 when 'snap_start' or "
-                "'provisioned_concurrency' is enabled — otherwise version pruning can delete "
-                "the version Zappa's managed alias still points to."
-            )
         self.context_header_mappings = self.stage_config.get("context_header_mappings", {})
         self.xray_tracing = self.stage_config.get("xray_tracing", False)
         self.desired_role_arn = self.stage_config.get("role_arn")
         self.layers = self.stage_config.get("layers", None)
         self.additional_text_mimetypes = self.stage_config.get("additional_text_mimetypes", None)
-
-        # check that BINARY_SUPPORT is True if additional_text_mimetypes is provided
-        if self.additional_text_mimetypes and not self.binary_support:
-            raise ClickException("zappa_settings.json has additional_text_mimetypes defined, but binary_support is False!")
 
         # Load ALB-related settings
         self.use_alb = self.stage_config.get("alb_enabled", False)
@@ -2864,22 +3003,6 @@ class ZappaCLI:
 
         # WebSocket support - explicit setting or auto-detected from zappa.websocket imports
         websocket_handler_module = self.stage_config.get("websocket_handler_module")
-        if websocket_handler_module:
-            if not isinstance(websocket_handler_module, str):
-                raise ClickException(
-                    "The 'websocket_handler_module' setting must be a string dotted module path, "
-                    f"got {type(websocket_handler_module).__name__} instead."
-                )
-            if websocket_handler_module.endswith(".py"):
-                raise ClickException(
-                    "The 'websocket_handler_module' setting must be a dotted module path "
-                    "(e.g. 'my_package.ws_handlers'), not a filesystem path ending in '.py'."
-                )
-            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", websocket_handler_module):
-                raise ClickException(
-                    "Invalid 'websocket_handler_module' setting. Expected a dotted module path "
-                    "(e.g. 'my_package.ws_handlers')."
-                )
         self.use_websocket = websocket_handler_module or self._detect_websocket_usage()
 
         # Additional tags
@@ -3025,6 +3148,12 @@ class ZappaCLI:
                         self.zappa_settings = json.load(json_file)
                     except ValueError:  # pragma: no cover
                         raise ValueError("Unable to load the Zappa settings JSON. It may be malformed.")
+
+            # Top-level keys starting with "$" (e.g. "$schema" for editors) are not stages.
+            if isinstance(self.zappa_settings, dict):
+                self.zappa_settings = {
+                    stage: config for stage, config in self.zappa_settings.items() if not str(stage).startswith("$")
+                }
         else:
 
             # No settings file exists, try to generate default from environment
@@ -3221,9 +3350,14 @@ class ZappaCLI:
 
         # If slim handler, path to project zip
         if self.stage_config.get("slim_handler", False):
-            settings_s += "ARCHIVE_PATH='s3://{0!s}/{1!s}'\n".format(
-                self.s3_bucket_name, self._get_slim_handler_archive_name()
-            )
+            # Point each deploy at its own archive rather than the shared
+            # "current" one, so a rolled back handler loads matching code.
+            # See issue #1383.
+            if self.zip_path and not self.package_only:
+                archive_name = os.path.basename(self.zip_path)
+            else:
+                archive_name = self._get_slim_handler_archive_name()
+            settings_s += "ARCHIVE_PATH='s3://{0!s}/{1!s}'\n".format(self.s3_bucket_name, archive_name)
 
             # since includes are for slim handler add the setting here by joining arbitrary list from zappa_settings file
             # and tell the handler we are the slim_handler
@@ -3303,10 +3437,23 @@ class ZappaCLI:
 
         # Remove the uploaded zip from S3, because it is now registered..
         if self.stage_config.get("delete_s3_zip", True):
-            self.zappa.remove_from_s3(self.zip_path, self.s3_bucket_name)
             if self.stage_config.get("slim_handler", False):
                 # Need to keep the project zip as the slim handler uses it.
                 self.zappa.remove_from_s3(self.handler_path, self.s3_bucket_name)
+                # Keep only as many project archives as there are retained
+                # Lambda versions, so rollbacks still find their code.
+                archives = self._get_slim_handler_versioned_archives()
+                if self.num_retained_versions:
+                    for archive, _ in archives[: -self.num_retained_versions]:
+                        self.zappa.remove_from_s3(archive, self.s3_bucket_name)
+                else:
+                    click.echo(
+                        click.style("Warning!", fg="red", bold=True)
+                        + " num_retained_versions is null, so no slim_handler project archives will be deleted"
+                        + " ({0} on S3, {1} total).".format(len(archives), human_size(sum(size for _, size in archives)))
+                    )
+            else:
+                self.zappa.remove_from_s3(self.zip_path, self.s3_bucket_name)
 
     def on_exit(self):
         """
@@ -3722,6 +3869,30 @@ def shamelessly_promote():
     )
     click.echo("Love!,")
     click.echo(" ~ Team " + click.style("Zappa", bold=True) + "!")
+
+
+def get_noninteractive_reason() -> Optional[str]:
+    """
+    Return why this session cannot answer prompts, or None when it can.
+    """
+    if os.environ.get(NONINTERACTIVE_ENV_VAR, "").strip().lower() in TRUTHY_ENV_VALUES:
+        return f"{NONINTERACTIVE_ENV_VAR} is set"
+    if os.environ.get("CI", "").strip().lower() not in FALSY_ENV_VALUES:
+        return "CI is set"
+    try:
+        stdin_is_tty = sys.stdin is not None and sys.stdin.isatty()
+    except ValueError:  # stdin is closed
+        stdin_is_tty = False
+    if not stdin_is_tty:
+        return "stdin is not a TTY"
+    return None
+
+
+def is_interactive() -> bool:
+    """
+    True when a user can answer prompts on stdin.
+    """
+    return get_noninteractive_reason() is None
 
 
 def disable_click_colors():

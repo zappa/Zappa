@@ -27,6 +27,13 @@ setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/zappa/Zappa",
+    project_urls={
+        "Documentation": "https://github.com/zappa/Zappa#readme",
+        "Changelog": "https://github.com/zappa/Zappa/blob/master/CHANGELOG.md",
+        "Issues": "https://github.com/zappa/Zappa/issues",
+        "Source": "https://github.com/zappa/Zappa",
+    },
+    keywords=["aws-lambda", "serverless", "django", "flask", "fastapi", "wsgi", "asgi", "api-gateway"],
     author="Rich Jones",
     author_email="rich@openwatch.net",
     entry_points={
@@ -37,7 +44,7 @@ setup(
     },
     classifiers=[
         "Environment :: Console",
-        "License :: OSI Approved :: Apache Software License",
+        "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3.9",
@@ -46,6 +53,7 @@ setup(
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
         "Programming Language :: Python :: 3.14",
+        "Programming Language :: Python :: 3.15",
         "Framework :: Django",
         "Framework :: Django :: 4.2",
         "Framework :: Django :: 5.2",
