@@ -5934,6 +5934,130 @@ class TestUpdateCognito(unittest.TestCase):
             AdminCreateUserConfig={},
         )
 
+    # Removing triggers: https://github.com/zappa/Zappa/issues/1512
+
+    app_arn = "arn:aws:lambda:us-east-1:123456789012:function:app-dev"
+
+    def _make_zappa_with_triggers(self, lambda_config):
+        return self._make_zappa(
+            {
+                "Id": "us-east-1_PoolId",
+                "Name": "my-pool",
+                "DeletionProtection": "ACTIVE",
+                "LambdaConfig": lambda_config,
+                "Policies": {"PasswordPolicy": {"MinimumLength": 8}},
+                "AdminCreateUserConfig": {"UnusedAccountValidityDays": 7},
+            }
+        )
+
+    def _assert_pool_updated_with(self, z, lambda_config):
+        z.cognito_client.update_user_pool.assert_called_once_with(
+            UserPoolId="us-east-1_PoolId",
+            PoolName="my-pool",
+            DeletionProtection="ACTIVE",
+            LambdaConfig=lambda_config,
+            Policies={"PasswordPolicy": {"MinimumLength": 8, "TemporaryPasswordValidityDays": 7}},
+            AdminCreateUserConfig={},
+        )
+
+    def _other_functions_triggers(self):
+        return {
+            # The name starts with this function's name.
+            "CustomMessage": self.app_arn + "2",
+            "CustomEmailSender": {"LambdaVersion": "V1_0", "LambdaArn": self.app_arn + "2"},
+            "KMSKeyID": "arn:aws:kms:us-east-1:123456789012:key/00000000-0000-0000-0000-000000000000",
+        }
+
+    def test_update_cognito_detaches_triggers_removed_from_settings(self):
+        others = self._other_functions_triggers()
+        z = self._make_zappa_with_triggers(
+            {
+                "PreSignUp": self.app_arn,
+                "PostAuthentication": self.app_arn + ":3",
+                "PreTokenGeneration": self.app_arn,
+                "PreTokenGenerationConfig": {"LambdaVersion": "V2_0", "LambdaArn": self.app_arn},
+                "PostConfirmation": self.app_arn,
+                **others,
+            }
+        )
+
+        z.update_cognito("app-dev", "us-east-1_PoolId", {"PostConfirmation"}, self.app_arn)
+
+        self._assert_pool_updated_with(z, {"PostConfirmation": self.app_arn, **others})
+
+    def test_update_cognito_detaches_last_trigger(self):
+        z = self._make_zappa_with_triggers({"PreSignUp": self.app_arn})
+
+        z.update_cognito("app-dev", "us-east-1_PoolId", set(), self.app_arn)
+
+        self._assert_pool_updated_with(z, {})
+
+    def test_update_cognito_keeps_version_of_configured_pre_token_generation(self):
+        lambda_config = {
+            "PreTokenGeneration": self.app_arn,
+            "PreTokenGenerationConfig": {"LambdaVersion": "V2_0", "LambdaArn": self.app_arn},
+        }
+        z = self._make_zappa_with_triggers({"PreSignUp": self.app_arn, **lambda_config})
+
+        z.update_cognito("app-dev", "us-east-1_PoolId", {"PreTokenGeneration"}, self.app_arn)
+
+        self._assert_pool_updated_with(z, lambda_config)
+
+    def _undeploy(self, z):
+        """Run `zappa undeploy` for app-dev; return its output and the names of the AWS calls, in order."""
+        z.lambda_client.get_function.return_value = {"Configuration": {"FunctionArn": self.app_arn}}
+        calls = mock.MagicMock()
+        calls.attach_mock(z.cognito_client.update_user_pool, "update_user_pool")
+        calls.attach_mock(z.lambda_client.delete_function, "delete_function")
+        zappa_cli = ZappaCLI()
+        zappa_cli.zappa = z
+        zappa_cli.api_stage = "dev"
+        zappa_cli.zappa_settings = {"dev": {}}
+        zappa_cli.lambda_name = "app-dev"
+        zappa_cli.use_alb = False
+        zappa_cli.use_apigateway = False
+        zappa_cli.cognito = {"user_pool": "us-east-1_PoolId", "triggers": []}
+        with mock.patch.object(z, "unschedule_events"), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            zappa_cli.undeploy(no_confirm=True)
+        return out.getvalue(), [call[0] for call in calls.mock_calls]
+
+    def test_undeploy_detaches_function_from_user_pool(self):
+        others = self._other_functions_triggers()
+        z = self._make_zappa_with_triggers(
+            {
+                "PreSignUp": self.app_arn,
+                "PostAuthentication": self.app_arn + ":3",
+                "PreTokenGenerationConfig": {"LambdaVersion": "V2_0", "LambdaArn": self.app_arn},
+                **others,
+            }
+        )
+
+        _, calls = self._undeploy(z)
+
+        self._assert_pool_updated_with(z, others)
+        self.assertEqual(calls, ["update_user_pool", "delete_function"])
+        z.lambda_client.add_permission.assert_not_called()
+
+    def test_undeploy_leaves_user_pool_without_own_triggers_alone(self):
+        z = self._make_zappa_with_triggers(self._other_functions_triggers())
+
+        _, calls = self._undeploy(z)
+
+        z.cognito_client.describe_user_pool.assert_called_once_with(UserPoolId="us-east-1_PoolId")
+        self.assertEqual(calls, ["delete_function"])
+
+    def test_undeploy_continues_with_warning_when_user_pool_is_gone(self):
+        z = self._make_zappa_with_triggers({})
+        z.cognito_client.describe_user_pool.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "User pool does not exist."}}, "DescribeUserPool"
+        )
+
+        output, calls = self._undeploy(z)
+
+        self.assertIn("Could not detach app-dev from Cognito user pool us-east-1_PoolId", output)
+        self.assertIn("User pool does not exist.", output)
+        self.assertEqual(calls, ["delete_function"])
+
 
 class TestUpdateCognitoTriggers(unittest.TestCase):
     """Tests for ZappaCLI.update_cognito_triggers LambdaConfig keys (#1511)"""
