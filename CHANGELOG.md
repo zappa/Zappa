@@ -9,6 +9,11 @@
   - `CustomEmailSender_*` and `CustomSMSSender_*` sources stop `zappa deploy` and `zappa update` with a message naming the source instead of failing in botocore or being dropped.
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
+* Deprecate `keep_warm` and change its default from `true` to `false` (#1445, #1451, #1452)
+  - `keep_warm` lowers cold start frequency for a single execution environment; it does not shorten cold starts. Use `snap_start` or `provisioned_concurrency` instead.
+  - Behavior change: stages that do not set `keep_warm` no longer get the keep-warm schedule on `zappa deploy`/`update`/`schedule`. Set `"keep_warm": true` to keep it.
+  - An existing `zappa-keep-warm` rule is removed on the next `zappa update`/`schedule` only when the stage has other `events`; otherwise run `zappa unschedule <stage>` to remove it.
+  - `zappa schedule` prints a deprecation warning when `keep_warm` is enabled.
 
 ## 0.63.1
 
