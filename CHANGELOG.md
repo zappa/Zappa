@@ -10,6 +10,7 @@
   - `CustomEmailSender_*` and `CustomSMSSender_*` sources stop `zappa deploy` and `zappa update` with a message naming the source instead of failing in botocore or being dropped.
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
+* Fix `zappa update` moving the `current-alb-version` alias to a version without the updated configuration when `provisioned_concurrency` is set without `snap_start`; the alias now moves after the version that captures the configuration is Active (#1481)
 * Fix `starting_position` being ignored for DynamoDB and Kinesis event sources, where Lambda requires it; the default is `LATEST`
 
 ## 0.63.1
