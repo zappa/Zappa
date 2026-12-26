@@ -5777,6 +5777,59 @@ class TestUploadToS3ErrorHandling(unittest.TestCase):
         z.s3_client.create_bucket.assert_not_called()
 
 
+class TestEventPermission(unittest.TestCase):
+    def setUp(self):
+        self.zappa = Zappa(aws_region="us-east-1", load_credentials=False)
+        self.zappa.lambda_client = self.client = mock.MagicMock()
+        self.zappa.sts_client = mock.MagicMock()
+        self.account = "123456789012"
+        self.zappa.sts_client.get_caller_identity.return_value = {"Account": self.account}
+        self.client.add_permission.return_value = {"ResponseMetadata": {"HTTPStatusCode": 201}}
+        self.topic = "arn:aws:sns:us-east-1:123456789012:orders"
+
+    def test_repeated_sns_permission_reuses_statement(self):
+        grant = self.zappa.create_event_permission
+        self.assertEqual(grant("worker", "sns.amazonaws.com", self.topic), self.client.add_permission.return_value)
+        self.client.get_policy.assert_not_called()
+        first = self.client.add_permission.call_args.kwargs
+        statement = {
+            "Sid": first["StatementId"],
+            "Effect": "Allow",
+            "Principal": {"Service": "sns.amazonaws.com"},
+            "Action": "lambda:InvokeFunction",
+            "Condition": {
+                "ArnLike": {"AWS:SourceArn": self.topic},
+                "StringEquals": {"AWS:SourceAccount": self.account},
+            },
+        }
+        self.client.add_permission.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "ResourceConflictException"}}, "AddPermission"
+        )
+        self.client.get_policy.return_value = {"Policy": json.dumps({"Statement": [statement]})}
+        grant("worker", "sns.amazonaws.com", self.topic)
+        self.assertEqual(first, self.client.add_permission.call_args.kwargs)
+        self.client.get_policy.assert_called_once_with(FunctionName="worker")
+        self.client.remove_permission.assert_not_called()
+
+        statement["Condition"]["ArnLike"]["AWS:SourceArn"] = self.topic + "-other"
+        self.client.get_policy.return_value = {"Policy": json.dumps({"Statement": [statement]})}
+        with self.assertRaises(botocore.exceptions.ClientError):
+            grant("worker", "sns.amazonaws.com", self.topic)
+
+    def test_distinct_sources_get_distinct_statements(self):
+        for topic in (self.topic, self.topic + "-other"):
+            self.zappa.create_event_permission("worker", "sns.amazonaws.com", topic)
+        self.assertEqual(len({call.kwargs["StatementId"] for call in self.client.add_permission.call_args_list}), 2)
+
+    def test_other_errors_propagate(self):
+        self.client.add_permission.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDeniedException"}}, "AddPermission"
+        )
+        with self.assertRaises(botocore.exceptions.ClientError):
+            self.zappa.create_event_permission("worker", "sns.amazonaws.com", self.topic)
+        self.client.get_policy.assert_not_called()
+
+
 class TestUpdateCognito(unittest.TestCase):
     """Tests for Zappa.update_cognito LambdaConfig merging (#1494)"""
 
@@ -5791,6 +5844,13 @@ class TestUpdateCognito(unittest.TestCase):
         z.lambda_client = mock.MagicMock()
         z.lambda_client.add_permission.return_value = {"ResponseMetadata": {"HTTPStatusCode": 201}}
         return z
+
+    def test_update_cognito_accepts_existing_permission(self):
+        z = self._make_zappa({"Policies": {"PasswordPolicy": {}}, "AdminCreateUserConfig": {}})
+        arn = "arn:aws:lambda:us-east-1:123456789012:function:worker"
+        with mock.patch.object(z, "create_event_permission", return_value=None) as grant:
+            z.update_cognito("worker", "us-east-1_PoolId", ["PostConfirmation"], arn)
+        grant.assert_called_once()
 
     def test_update_cognito_merges_new_trigger_with_existing_lambda_config(self):
         existing_arn = "arn:aws:lambda:us-east-1:123456789012:function:existing-pre-signup"
