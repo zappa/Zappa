@@ -21,6 +21,7 @@ import time
 import zipfile
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -99,6 +100,12 @@ INIT_NONINTERACTIVE_HINT = (
     "init needs an interactive terminal: generate the settings file instead with "
     "`zappa settings --stage dev --config app_function=app.app --config s3_bucket=<bucket> > zappa_settings.json`"
 )
+
+
+# The "action" values in the output of `zappa deploy --update-if-exists --json`.
+class DeployAction(str, Enum):
+    DEPLOY = "deploy"
+    UPDATE = "update"
 
 
 ##
@@ -740,9 +747,9 @@ class ZappaCLI:
                 else:
                     click.echo("Updating {}..".format(self.lambda_name))
                     self.update(self.vargs["zip"], docker_image_uri=self.vargs["docker_image_uri"])
-                    return "update"
+                    return DeployAction.UPDATE
             self.deploy(self.vargs["zip"], self.vargs["docker_image_uri"])
-            return "deploy"
+            return DeployAction.DEPLOY
         if command == "package":  # pragma: no cover
             self.package(self.vargs["output"])
         if command == "template":  # pragma: no cover
