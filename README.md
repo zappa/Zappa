@@ -435,6 +435,14 @@ The exit code is `0` when there are no errors (warnings are allowed) and `1` whe
 
 ### Initial Deployments
 
+For scripts and agents, we recommend using the same command on every run:
+
+    $ zappa deploy production --update-if-exists
+
+Zappa checks whether the Lambda function exists using `lambda:GetFunction`. It reports which action it takes and runs `deploy` for a new function or `update` for an existing one.
+
+Add `--json` to get a result such as `{"stage": "production", "action": "update"}` on stdout. With `--all`, the result is an array of these objects, one per stage.
+
 Once your settings are configured, you can package and deploy your application to a stage called "production" with a single command:
 
     $ zappa deploy production

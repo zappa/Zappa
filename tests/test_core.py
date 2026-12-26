@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -4449,6 +4449,12 @@ class TestZappa(unittest.TestCase):
         self.assertIn("num_retained_versions is null", output)
         self.assertIn("2 on S3, 2.0KiB total", output)
 
+        zappa_cli.vargs = {"json": True, "update_if_exists": True}
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            zappa_cli.on_exit()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("num_retained_versions is null", stderr.getvalue())
+
     def test_package_keeps_current_project_archive_path(self):
         # `zappa package` uploads nothing, so the packaged slim handler keeps
         # pointing at the shared _current_project.tar.gz key.
@@ -6044,6 +6050,68 @@ def cli_session(tty=True, stdin=None, **env):
             if key not in env:
                 os.environ.pop(key, None)
         yield
+
+
+class TestDeployUpdateIfExists(unittest.TestCase):
+    def setUp(self):
+        self.cli = ZappaCLI()
+        self.cli.zappa_settings = {"dev": {}}
+        self.cli.lambda_name = "project-dev"
+        self.cli.zappa = mock.Mock()
+        self.cli.load_settings_file = mock.Mock()
+        self.cli.load_settings = mock.Mock()
+        self.cli.callback = mock.Mock()
+        self.cli.deploy = mock.Mock()
+        self.cli.update = mock.Mock()
+
+    def test_update_if_exists_deploys_then_updates(self):
+        missing = botocore.exceptions.ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetFunction")
+        self.cli.zappa.get_lambda_function.side_effect = [missing, "arn:aws:lambda"]
+        argv = ["deploy", "dev", "--update-if-exists", "--zip", "app.zip"]
+        with cli_session(tty=False), redirect_stdout(io.StringIO()) as output:
+            self.cli.handle(argv)
+            self.cli.deploy.assert_called_once_with("app.zip", None)
+            self.cli.update.assert_not_called()
+            self.assertIn("Deploying", output.getvalue())
+
+            self.cli.handle(argv)
+            self.cli.deploy.assert_called_once()
+            self.cli.update.assert_called_once_with("app.zip", docker_image_uri=None)
+            self.assertIn("Updating", output.getvalue())
+            self.assertNotIn("Calling deploy", output.getvalue())
+
+    def test_update_if_exists_json_reports_action_without_progress(self):
+        missing = botocore.exceptions.ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetFunction")
+        self.cli.zappa.get_lambda_function.side_effect = [missing, "arn:aws:lambda"]
+        self.cli.deploy.side_effect = self.cli.update.side_effect = lambda *args, **kwargs: print("Progress")
+        for action in ("deploy", "update"):
+            with cli_session(tty=False), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as err:
+                self.cli.handle(["deploy", "dev", "--update-if-exists", "--json"])
+            self.assertEqual(json.loads(output.getvalue()), {"stage": "dev", "action": action})
+            self.assertIn("Progress", err.getvalue())
+
+    def test_update_if_exists_json_all_stages(self):
+        self.cli.zappa_settings = {"dev": {}, "prod": {}}
+        with cli_session(tty=False), redirect_stdout(io.StringIO()) as output:
+            self.cli.handle(["deploy", "--all", "--update-if-exists", "--json"])
+        self.assertEqual(
+            json.loads(output.getvalue()), [{"stage": "dev", "action": "update"}, {"stage": "prod", "action": "update"}]
+        )
+
+    def test_update_if_exists_does_not_deploy_on_lookup_error(self):
+        self.cli.zappa.get_lambda_function.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDeniedException"}}, "GetFunction"
+        )
+        with cli_session(tty=False), self.assertRaises(botocore.exceptions.ClientError):
+            self.cli.handle(["deploy", "dev", "--update-if-exists"])
+        self.cli.deploy.assert_not_called()
+        self.cli.update.assert_not_called()
+
+    def test_plain_deploy_skips_lookup(self):
+        with cli_session(tty=False):
+            self.cli.handle(["deploy", "dev"])
+        self.cli.zappa.get_lambda_function.assert_not_called()
+        self.cli.deploy.assert_called_once_with(None, None)
 
 
 class TestNonInteractive(unittest.TestCase):

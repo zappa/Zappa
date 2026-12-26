@@ -19,7 +19,9 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -98,6 +100,12 @@ INIT_NONINTERACTIVE_HINT = (
     "init needs an interactive terminal: generate the settings file instead with "
     "`zappa settings --stage dev --config app_function=app.app --config s3_bucket=<bucket> > zappa_settings.json`"
 )
+
+
+# The "action" values in the output of `zappa deploy --update-if-exists --json`.
+class DeployAction(str, Enum):
+    DEPLOY = "deploy"
+    UPDATE = "update"
 
 
 ##
@@ -314,6 +322,11 @@ class ZappaCLI:
         # Deploy
         ##
         deploy_parser = subparsers.add_parser("deploy", parents=[env_parser], help="Deploy application.")
+        deploy_parser.add_argument(
+            "--update-if-exists",
+            action="store_true",
+            help="Update the Lambda function if it already exists.",
+        )
         deploy_parser.add_argument(
             "-z",
             "--zip",
@@ -650,13 +663,22 @@ class ZappaCLI:
             else:
                 stages.append(self.stage_env)
 
+        report_actions = self.vargs.get("update_if_exists") and self.vargs.get("json")
+        actions = []
         for stage in stages:
             try:
-                self.dispatch_command(self.command, stage)
+                if report_actions:
+                    with redirect_stdout(sys.stderr):
+                        action = self.dispatch_command(self.command, stage)
+                    actions.append({"stage": stage, "action": action})
+                else:
+                    self.dispatch_command(self.command, stage)
             except ClickException as e:
                 # Discussion on exit codes: https://github.com/Miserlou/Zappa/issues/407
                 e.show()
                 sys.exit(e.exit_code)
+        if report_actions:
+            click.echo(json.dumpsJSON(actions if all_stages else actions[0]))
 
     def dispatch_command(self, command, stage):
         """
@@ -667,7 +689,7 @@ class ZappaCLI:
         self.api_stage = stage
 
         if command not in ["status", "manage"]:
-            if not self.vargs.get("json", None):
+            if not self.vargs.get("json") and not self.vargs.get("update_if_exists"):
                 click.echo(
                     "Calling "
                     + click.style(command, fg="green", bold=True)
@@ -714,7 +736,20 @@ class ZappaCLI:
 
         # Hand it off
         if command == "deploy":  # pragma: no cover
+            # https://github.com/zappa/Zappa/issues/1519
+            if self.vargs.get("update_if_exists"):
+                try:
+                    self.zappa.get_lambda_function(self.lambda_name)
+                except botocore.exceptions.ClientError as e:
+                    if e.response["Error"]["Code"] != "ResourceNotFoundException":
+                        raise
+                    click.echo("Deploying {}..".format(self.lambda_name))
+                else:
+                    click.echo("Updating {}..".format(self.lambda_name))
+                    self.update(self.vargs["zip"], docker_image_uri=self.vargs["docker_image_uri"])
+                    return DeployAction.UPDATE
             self.deploy(self.vargs["zip"], self.vargs["docker_image_uri"])
+            return DeployAction.DEPLOY
         if command == "package":  # pragma: no cover
             self.package(self.vargs["output"])
         if command == "template":  # pragma: no cover
@@ -3438,7 +3473,8 @@ class ZappaCLI:
                     click.echo(
                         click.style("Warning!", fg="red", bold=True)
                         + " num_retained_versions is null, so no slim_handler project archives will be deleted"
-                        + " ({0} on S3, {1} total).".format(len(archives), human_size(sum(size for _, size in archives)))
+                        + " ({0} on S3, {1} total).".format(len(archives), human_size(sum(size for _, size in archives))),
+                        err=(self.vargs or {}).get("json", False),
                     )
             else:
                 self.zappa.remove_from_s3(self.zip_path, self.s3_bucket_name)
