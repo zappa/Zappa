@@ -2899,6 +2899,7 @@ class ZappaCLI:
 
         self.app_function = self.stage_config.get("app_function", None)
         self.app_type = self.stage_config.get("app_type", None)
+        self.asgi_lifespan = self.stage_config.get("asgi_lifespan", False) is True
         self.exception_handler = self.stage_config.get("exception_handler", None)
         self.aws_region = self.stage_config.get("aws_region", None)
         self.debug = self.stage_config.get("debug", True)
@@ -3260,6 +3261,7 @@ class ZappaCLI:
 
         if self.app_type:
             settings_s += "APP_TYPE='{0!s}'\n".format(self.app_type)
+        settings_s += f"ASGI_LIFESPAN={self.asgi_lifespan!r}\n"
 
         if self.use_websocket:
             settings_s += "WEBSOCKET_HANDLER_MODULE='{0!s}'\n".format(self.use_websocket)
