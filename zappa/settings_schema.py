@@ -139,6 +139,12 @@ SETTINGS: Tuple[Setting, ...] = (
         enum=("x86_64", "arm64"),
     ),
     Setting(
+        "asgi_lifespan",
+        ("boolean",),
+        "Run ASGI lifespan startup once per Lambda execution environment. Shutdown is not guaranteed.",
+        default=False,
+    ),
+    Setting(
         "assume_policy",
         ("string",),
         "Path to an IAM assume-role policy JSON file.",

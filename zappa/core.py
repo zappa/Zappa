@@ -3011,7 +3011,7 @@ class Zappa:
             logger.error("Cognito:  Failed to update user pool: %s", result)
 
         # Now we need to add a policy to the IAM that allows cognito access
-        result = self.create_event_permission(
+        self.create_event_permission(
             lambda_name,
             "cognito-idp.amazonaws.com",
             "arn:aws:cognito-idp:{}:{}:userpool/{}".format(
@@ -3020,8 +3020,6 @@ class Zappa:
                 user_pool,
             ),
         )
-        if result["ResponseMetadata"]["HTTPStatusCode"] != 201:
-            logger.error("Cognito:  Failed to update lambda permission: %s", result)
 
     def delete_stack(self, name, wait=False):
         """
@@ -3585,16 +3583,20 @@ class Zappa:
 
     def create_event_permission(self, lambda_name, principal, source_arn):
         """
-        Create permissions to link to an event.
+        Grant event invocation, returning the AddPermission response or None for an existing grant.
+        Related: https://github.com/zappa/Zappa/issues/1495
         Related: http://docs.aws.amazon.com/lambda/latest/dg/with-s3-example-configure-event-source.html
         """
         logger.debug("Adding new permission to invoke Lambda function: {}".format(lambda_name))
 
         account_id: str = self.sts_client.get_caller_identity().get("Account")  # type: ignore
 
-        permission_response = self.lambda_client.add_permission(
+        # Use the same statement ID on every deployment of this grant.
+        identity = json.dumps([lambda_name, principal, source_arn, account_id])
+        statement_id = "zappa-" + hashlib.sha256(identity.encode()).hexdigest()
+        permission = dict(
             FunctionName=lambda_name,
-            StatementId="".join(random.choice(string.ascii_uppercase + string.digits) for _ in range(8)),
+            StatementId=statement_id,
             Action="lambda:InvokeFunction",
             Principal=principal,
             SourceArn=source_arn,
@@ -3605,6 +3607,28 @@ class Zappa:
             # https://github.com/zappa/Zappa/issues/1039
             SourceAccount=account_id,
         )
+
+        try:
+            permission_response = self.lambda_client.add_permission(**permission)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceConflictException":
+                raise
+            # A conflict can also mean another operation is in progress.
+            policy = json.loads(self.lambda_client.get_policy(FunctionName=lambda_name)["Policy"])
+            conditions = {
+                "ArnLike": {"AWS:SourceArn": source_arn},
+                "StringEquals": {"AWS:SourceAccount": account_id},
+            }
+            for statement in policy["Statement"]:
+                if (
+                    statement.get("Sid") == statement_id
+                    and statement.get("Effect") == "Allow"
+                    and statement.get("Principal") == {"Service": principal}
+                    and statement.get("Action") == permission["Action"]
+                    and statement.get("Condition") == conditions
+                ):
+                    return None
+            raise
 
         if permission_response["ResponseMetadata"]["HTTPStatusCode"] != 201:
             logger.error("Problem creating permission to invoke Lambda function")

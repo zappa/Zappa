@@ -21,7 +21,12 @@ from werkzeug.wrappers import Response
 # This file may be copied into a project's root,
 # so handle both scenarios.
 try:
-    from zappa.asgi import ASGIHandler, create_asgi_request_body, create_asgi_scope
+    from zappa.asgi import (
+        ASGIHandler,
+        LifespanRunner,
+        create_asgi_request_body,
+        create_asgi_scope,
+    )
     from zappa.middleware import ZappaWSGIMiddleware
     from zappa.utilities import (
         DEFAULT_TEXT_MIMETYPES,
@@ -30,7 +35,12 @@ try:
     )
     from zappa.wsgi import common_log, create_wsgi_request
 except ImportError:  # pragma: no cover
-    from .asgi import ASGIHandler, create_asgi_request_body, create_asgi_scope
+    from .asgi import (
+        ASGIHandler,
+        LifespanRunner,
+        create_asgi_request_body,
+        create_asgi_scope,
+    )
     from .middleware import ZappaWSGIMiddleware
     from .utilities import DEFAULT_TEXT_MIMETYPES, import_and_get_function, parse_s3_url
     from .wsgi import common_log, create_wsgi_request
@@ -257,6 +267,10 @@ class LambdaHandler:
                     "Verify the module is included in your deployment package.",
                     ws_module,
                 )
+
+        self.lifespan_runner = None
+        if self.app_type == "asgi" and self.asgi_app is not None and getattr(self.settings, "ASGI_LIFESPAN", False):
+            self.lifespan_runner = LifespanRunner(self.asgi_app)
 
     def _get_boto_session(self):
         """Return the configured boto3 session, or create a default one.
@@ -536,7 +550,11 @@ class LambdaHandler:
         body = create_asgi_request_body(event, binary_support=settings.BINARY_SUPPORT)
 
         asgi_handler = ASGIHandler(self.asgi_app, scope, body)
-        asgi_handler.run()
+        if self.lifespan_runner is not None:
+            scope["state"] = self.lifespan_runner.state.copy()
+            asgi_handler.run(self.lifespan_runner.loop)
+        else:
+            asgi_handler.run()
         return asgi_handler, scope
 
     def _create_lambda_wsgi_environ(
