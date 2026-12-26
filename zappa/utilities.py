@@ -316,6 +316,10 @@ class EventSourceMappingMixin(BaseEventSource):
     def batch_window(self) -> int:
         return self._config.get("batch_window", 1 if self.batch_size > 10 else 0)
 
+    @property
+    def starting_position(self) -> str:
+        return self._config.get("starting_position", "LATEST")
+
     def _get_uuid(self, function_arn: str) -> Optional[str]:
         uuid = None
         response = self._lambda.list_event_source_mappings(
@@ -338,6 +342,9 @@ class EventSourceMappingMixin(BaseEventSource):
             # Add batch window for SQS
             if hasattr(self, "_supports_batch_window") and self._supports_batch_window:
                 kwargs["MaximumBatchingWindowInSeconds"] = self.batch_window
+            # Lambda requires a starting position for streams
+            if hasattr(self, "_requires_starting_position") and self._requires_starting_position:
+                kwargs["StartingPosition"] = self.starting_position
 
             response = self._lambda.create_event_source_mapping(**kwargs)
             LOG.debug(response)
@@ -424,12 +431,14 @@ class DynamoDBStreamEventSource(EventSourceMappingMixin, BaseEventSource):
     """DynamoDB Stream event source implementation"""
 
     _supports_batch_window = False
+    _requires_starting_position = True
 
 
 class KinesisEventSource(EventSourceMappingMixin, BaseEventSource):
     """Kinesis event source implementation"""
 
     _supports_batch_window = False
+    _requires_starting_position = True
 
 
 class S3EventSource(BaseEventSource):

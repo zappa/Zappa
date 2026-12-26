@@ -16,6 +16,7 @@ from zappa.utilities import (
     EventSourceMappingMixin,
     InvalidAwsLambdaName,
     S3EventSource,
+    add_event_source,
     conflicts_with_a_neighbouring_module,
     contains_python_files_or_subdirs,
     detect_django_settings,
@@ -519,6 +520,40 @@ class EventSourceMappingStatusTestCase(unittest.TestCase):
         mixin = self._make_mixin(mock_client)
         result = mixin.status("arn:aws:lambda:us-east-1:123456789:function:my-func")
         self.assertIsNone(result)
+
+
+class EventSourceMappingStartingPositionTestCase(unittest.TestCase):
+    """Tests for the starting_position setting of DynamoDB and Kinesis streams"""
+
+    dynamodb_arn = "arn:aws:dynamodb:us-east-1:123456789:table/my-table/stream/2016-05-11T00:00:00.000"
+    kinesis_arn = "arn:aws:kinesis:us-east-1:123456789:stream/my-stream"
+    sqs_arn = "arn:aws:sqs:us-east-1:123456789:my-queue"
+
+    def _create_mapping(self, **event_source):
+        """Add the event source and return the arguments of create_event_source_mapping()"""
+        mock_client = mock.MagicMock()
+        mock_client.list_event_source_mappings.return_value = {"EventSourceMappings": []}
+        session = mock.MagicMock()
+        session.client.return_value = mock_client
+        add_event_source(event_source, "arn:aws:lambda:us-east-1:123456789:function:my-func", "app.handler", session)
+        return mock_client.create_event_source_mapping.call_args.kwargs
+
+    def test_stream_uses_configured_starting_position(self):
+        for arn in (self.dynamodb_arn, self.kinesis_arn):
+            with self.subTest(arn=arn):
+                kwargs = self._create_mapping(arn=arn, starting_position="TRIM_HORIZON")
+                self.assertEqual(kwargs.get("StartingPosition"), "TRIM_HORIZON")
+
+    def test_stream_starting_position_defaults_to_latest(self):
+        for arn in (self.dynamodb_arn, self.kinesis_arn):
+            with self.subTest(arn=arn):
+                kwargs = self._create_mapping(arn=arn)
+                self.assertEqual(kwargs.get("StartingPosition"), "LATEST")
+
+    def test_sqs_has_no_starting_position(self):
+        """A queue has no starting position, Lambda only accepts it for streams."""
+        kwargs = self._create_mapping(arn=self.sqs_arn, starting_position="TRIM_HORIZON")
+        self.assertNotIn("StartingPosition", kwargs)
 
 
 class TestMergeSnsFilterPolicies(unittest.TestCase):
