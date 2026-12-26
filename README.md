@@ -17,6 +17,7 @@
 - [Quick Reference](#quick-reference)
   - [Minimal Configs](#minimal-configs)
   - [CLI Commands](#cli-commands)
+    - [Machine-readable output (--json), NO_COLOR, and exit codes](#machine-readable-output---json-no_color-and-exit-codes)
     - [Non-interactive use (CI and coding agents)](#non-interactive-use-ci-and-coding-agents)
   - [Limitations and Constraints](#limitations-and-constraints)
 - [Installation and Configuration](#installation-and-configuration)
@@ -218,6 +219,47 @@ Zappa also lets you build hybrid event-driven applications with **free SSL certi
 | `zappa certify` | Set up SSL certificate for custom domain |
 
 Every command except `manage` accepts `-y/--yes` to auto-confirm prompts (`undeploy`, `certify`).
+
+#### Machine-readable output (--json), NO_COLOR, and exit codes
+
+Pass `-j` or `--json` after the command, for example `zappa status dev --json > status.json`.
+Zappa writes one JSON document to stdout. Banners, progress, warnings, and diagnostic logs go to stderr.
+JSON mode disables progress bars and the version check. For human output, a nonempty `NO_COLOR` disables
+color in automatic mode. Use `zappa --color=always` to force color or `--color=never` to disable it.
+`tail --force-color` also overrides `NO_COLOR`.
+
+| Command | JSON result fields or document |
+|---|---|
+| `deploy`, `update` | `stage`, `function_name`, `function_arn`, `version`, `api_url`, `function_url`, `websocket_url` |
+| `undeploy` | `stage`, `function_name`, `undeployed`, `removed_logs` |
+| `rollback` | `stage`, `function_name`, `function_arn`, `versions_back`, `version` |
+| `schedule` | `stage`, `function_name`, `events`, `sns_topic_arn`, `dynamodb_table` |
+| `unschedule` | `stage`, `function_name`, `unscheduled`, `removed_sns_topics` |
+| `package` | `stage`, `package_path`, `handler_path`, `size_bytes`, `slim_handler_archive` |
+| `template` | CloudFormation template object |
+| `status` | Deployment status object, including `Lambda Name` and `Lambda ARN` |
+| `invoke`, `manage` | `stage`, `function_name`, `status_code`, `payload`, `log` |
+| `tail` | `stage`, `function_name`, `logs` containing one snapshot of `timestamp` and `message` pairs |
+| `certify` | `stage`, `domain`, `certified`, `manual`. JSON mode omits certificate and private key material. |
+| `validate` | `valid`, `errors`, `warnings`, including when validation fails |
+| `save-python-settings-file` | `stage`, `output_path` |
+| `settings` | Generated settings object keyed by stage |
+| `init` | `settings_file`, `stages`, `created`. Requires an interactive session. |
+| `shell` | Returns an `unsupported_json` error because the shell is interactive |
+
+A single stage returns its result directly. When `--all` selects multiple stages, the result looks like
+`{"stages": {"dev": {...}, "prod": {...}}}`. `validate --all` combines all stages in one validation report.
+On command failure, stdout contains an error object such as
+`{"error": {"code": "not_deployed", "message": "This application isn't deployed yet.", "hint": "Run 'zappa deploy dev' first."}}`.
+The `hint` is `null` when there is no suggested action.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Invalid arguments, settings or validation failure, unanswered prompt, or local error |
+| `2` | AWS API, credentials, deployment service, or Lambda execution failure |
+| `3` | Stage already deployed or missing a required deployment |
+| `130` | Interrupted by the user |
 
 #### Non-interactive use (CI and coding agents)
 
