@@ -952,6 +952,15 @@ class TestZappa(unittest.TestCase):
         json.loads(ASSUME_POLICY)
         json.loads(ATTACH_POLICY)
 
+    def test_default_execution_policy_excludes_route53(self):
+        for statement in json.loads(ATTACH_POLICY)["Statement"]:
+            if statement["Effect"] != "Allow":
+                continue
+            actions = statement["Action"]
+            for action in [actions] if isinstance(actions, str) else actions:
+                self.assertFalse(action.lower().startswith("route53:"), action)
+                self.assertNotEqual(action, "*")
+
     def test_schedule_events(self):
         z = Zappa()
         path = os.getcwd()
