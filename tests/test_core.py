@@ -364,6 +364,45 @@ class TestZappa(unittest.TestCase):
         legacy_only_filename = "somepackage-1.0.0-cp313-cp313-manylinux2014_x86_64.whl"
         self.assertIsNotNone(pattern.match(legacy_only_filename))
 
+    def test_manylinux_abi3_wheel_platform_tag_sort_order(self):
+        """abi3 wheels are matched whichever order their platform tags are in (#1063)."""
+        from zappa.core import build_manylinux_wheel_file_match_pattern
+
+        pattern = build_manylinux_wheel_file_match_pattern("python3.11", "x86_64")
+        for matching in (
+            "cryptography-46.0.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+            "cryptography-45.0.0-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            "cryptography-46.0.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+            "demo-1.0-cp39-abi3-manylinux2014_x86_64.whl",
+        ):
+            with self.subTest(matching):
+                self.assertIsNotNone(pattern.match(matching))
+        for other in (
+            "cryptography-46.0.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+            "demo-1.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+            "demo-1.0-cp311-abi3-musllinux_1_2_x86_64.whl",
+        ):
+            with self.subTest(other):
+                self.assertIsNone(pattern.match(other))
+
+    def test_get_manylinux_wheel_url_abi3_legacy_tag_first(self):
+        """The manylinux_2_28 wheel does not load on the python3.11 runtime, which has glibc 2.26 (#1063)."""
+        # Same names and order as PyPI returns for cryptography 46.0.0
+        filenames = [
+            "cryptography-46.0.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+            "cryptography-46.0.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+            "cryptography-46.0.0-cp311-abi3-manylinux_2_34_x86_64.whl",
+        ]
+        package_data = {
+            "releases": {"46.0.0": [{"url": f"https://example.com/{name}", "filename": name} for name in filenames]}
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with mock.patch("zappa.core.tempfile.gettempdir", return_value=tmp_dir):
+                with mock.patch("zappa.core.requests.get") as mock_get:
+                    mock_get.return_value.json.return_value = package_data
+                    _, filename = Zappa(runtime="python3.11").get_manylinux_wheel_url("cryptography", "46.0.0")
+        self.assertEqual(filename, filenames[0])
+
     def test_verify_downloaded_manylinux_wheel(self):
         z = Zappa(runtime="python3.10")
         cached_wheels_dir = Path(tempfile.gettempdir()) / "cached_wheels"

@@ -11,6 +11,9 @@
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
 * Fix `starting_position` being ignored for DynamoDB and Kinesis event sources, where Lambda requires it; the default is `LATEST`
+* Fix `abi3` wheels being skipped when their legacy platform tag comes first, as in `manylinux2014_x86_64.manylinux_2_17_x86_64` (#1063)
+  - `cryptography` 45.0.4+ was packaged with its `manylinux_2_28` wheel, which needs a newer glibc than the `python3.9` to `python3.11` runtimes have; packages with no other wheel, such as `protobuf` and `psutil`, kept the locally installed build.
+  - Wheels downloaded by an earlier version stay in `cached_wheels` in the system's temporary directory; delete that folder once after upgrading.
 
 ## 0.63.1
 
