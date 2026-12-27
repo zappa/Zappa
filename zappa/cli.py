@@ -900,7 +900,7 @@ class ZappaCLI:
             # Make sure the necessary IAM execution roles are available
             if self.manage_roles:
                 try:
-                    self.zappa.create_iam_roles()
+                    self.zappa.create_iam_roles(lambda_name=self.lambda_name)
                 except botocore.client.ClientError as ce:
                     raise ClickException(
                         click.style("Failed", fg="red")
@@ -1192,7 +1192,7 @@ class ZappaCLI:
             # Make sure the necessary IAM execution roles are available
             if self.manage_roles:
                 try:
-                    self.zappa.create_iam_roles()
+                    self.zappa.create_iam_roles(lambda_name=self.lambda_name)
                 except botocore.client.ClientError:
                     click.echo(click.style("Failed", fg="red") + " to " + click.style("manage IAM roles", bold=True) + "!")
                     click.echo(
