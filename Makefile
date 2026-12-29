@@ -88,6 +88,9 @@ test-settings-schema:
 settings-schema:
 	python -m zappa.settings_schema > zappa_settings.schema.json
 
+test-cli-output:
+	pytest tests/test_cli_output.py --cov=zappa --durations=0
+
 test-validate:
 	pytest tests/test_validate.py --cov=zappa --durations=0
 
@@ -106,6 +109,7 @@ tests:
 		tests/test_utilities.py \
 		tests/test_asgi.py \
 		tests/test_settings_schema.py \
+		tests/test_cli_output.py \
 		tests/test_validate.py \
 		--cov=zappa \
 		--cov-report=xml \

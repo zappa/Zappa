@@ -7,7 +7,7 @@ from io import BytesIO
 
 import mock
 
-from zappa.cli import ZappaCLI
+from zappa.cli import ZappaCLI, ZappaCLIError
 from zappa.core import Zappa
 from zappa.handler import LambdaHandler
 from zappa.utilities import add_event_source, remove_event_source
@@ -482,7 +482,10 @@ class TestZappa(unittest.TestCase):
         # deploy attaches the stage's cognito triggers, as update does
         cognito.assert_called_once_with()
         zappa_cli.update()
-        zappa_cli.rollback(1)
+        # This recording does not allow a rollback, so it aborts, and the
+        # CLI reports an aborted rollback as an error.
+        with self.assertRaisesRegex(ZappaCLIError, "Rollback aborted"):
+            zappa_cli.rollback(1)
         zappa_cli.tail(since=0, filter_pattern="", keep_open=False)
         zappa_cli.schedule()
         zappa_cli.unschedule()

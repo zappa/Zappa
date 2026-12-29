@@ -10,6 +10,7 @@ import base64
 import collections
 import importlib
 import inspect
+import json as std_json
 import os
 import pkgutil
 import random
@@ -18,7 +19,9 @@ import string
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -26,7 +29,7 @@ from typing import Any, Dict, List, Optional, Union
 import argcomplete
 import botocore
 import click
-import hjson as json
+import hjson
 import requests
 import slugify
 import toml
@@ -42,6 +45,7 @@ from .core import (
     DEFAULT_AWS_REGION,
     PROVISIONED_CONCURRENCY_LAMBDA_ALIAS,
     SNAPSTART_LAMBDA_ALIAS,
+    StackError,
     Zappa,
 )
 from .settings_checks import (
@@ -98,6 +102,37 @@ INIT_NONINTERACTIVE_HINT = (
     "init needs an interactive terminal: generate the settings file instead with "
     "`zappa settings --stage dev --config app_function=app.app --config s3_bucket=<bucket> > zappa_settings.json`"
 )
+
+EXIT_SUCCESS = 0
+EXIT_USER_ERROR = 1
+EXIT_AWS_ERROR = 2
+EXIT_STATE_ERROR = 3
+EXIT_INTERRUPTED = 130
+
+
+def is_color_disabled(color_arg: str = "auto") -> bool:
+    return color_arg == "never" or (color_arg == "auto" and bool(os.environ.get("NO_COLOR")))
+
+
+class ZappaCLIError(ClickException):
+    def __init__(self, message, exit_code=EXIT_USER_ERROR, code="user_error", hint: Optional[str] = None):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.code = code
+        self.hint = hint
+
+
+class _ZappaArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ZappaCLIError(message)
+
+
+def _aws_error(message):
+    return ZappaCLIError(message, EXIT_AWS_ERROR, "aws_error")
+
+
+def _emit_json(result):
+    click.echo(std_json.dumps(result, indent=2, allow_nan=False))
 
 
 ##
@@ -253,14 +288,81 @@ class ZappaCLI:
                 + ".\nSee the 'Docker Workflows' section of the README for details."
             )
 
+    @property
+    def json_output(self):
+        return (self.vargs or {}).get("json", False)
+
+    def _echo_status(self, message):
+        click.echo(message, err=True)
+
+    def _not_deployed(self):
+        return ZappaCLIError(
+            "This application isn't deployed yet.",
+            EXIT_STATE_ERROR,
+            "not_deployed",
+            f"Run 'zappa deploy {self.api_stage}' first.",
+        )
+
+    def _classify_exception(self, exc):
+        if isinstance(exc, ZappaCLIError):
+            return exc
+        if isinstance(exc, KeyboardInterrupt):
+            return ZappaCLIError("Interrupted", EXIT_INTERRUPTED, "interrupted")
+        if isinstance(exc, botocore.exceptions.ClientError):
+            if exc.response.get("Error", {}).get("Code") == "ResourceNotFoundException" and exc.operation_name in {
+                "GetFunction",
+                "GetFunctionConfiguration",
+                "Invoke",
+                "ListVersionsByFunction",
+                "UpdateFunctionCode",
+                "UpdateFunctionConfiguration",
+            }:
+                return self._not_deployed()
+            return _aws_error(str(exc))
+        if isinstance(exc, (botocore.exceptions.BotoCoreError, StackError)) or isinstance(
+            exc.__cause__, botocore.exceptions.ClientError
+        ):
+            return _aws_error(str(exc))
+        if isinstance(exc, ClickException):
+            return ZappaCLIError(exc.format_message())
+        if isinstance(exc, ValueError):
+            return ZappaCLIError(str(exc), code="config_error")
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        if not self.json_output:
+            shamelessly_promote(err=True)
+        return ZappaCLIError(str(exc) or type(exc).__name__)
+
+    def _emit_error(self, exc):
+        error = self._classify_exception(exc)
+        if self.json_output:
+            hint = click.unstyle(error.hint) if error.hint else None
+            _emit_json({"error": {"code": error.code, "message": click.unstyle(error.message), "hint": hint}})
+        else:
+            error.show(file=sys.stderr)
+            if error.hint and error.hint not in error.message:
+                self._echo_status(error.hint)
+        return error.exit_code
+
     def handle(self, argv=None):
+        argv = sys.argv[1:] if argv is None else argv
+        # Usage errors can occur before parse_args returns a namespace.
+        self.vargs = {"json": "--json" in argv or "-j" in argv}
+        with Context(Command("zappa")) as context:
+            if self.json_output or is_color_disabled():
+                context.color = False
+            try:
+                self._run(argv, context)
+            except (Exception, KeyboardInterrupt) as exc:
+                sys.exit(self._emit_error(exc))
+
+    def _run(self, argv, context):
         """
         Main function.
         Parses command, load settings and dispatches accordingly.
         """
 
         desc = "Zappa - Deploy Python applications to AWS Lambda" " and API Gateway.\n"
-        parser = argparse.ArgumentParser(description=desc)
+        parser = _ZappaArgumentParser(description=desc)
         parser.add_argument(
             "-v",
             "--version",
@@ -399,6 +501,8 @@ class ZappaCLI:
         ##
         manage_parser = subparsers.add_parser("manage", help="Invoke remote Django manage.py commands.")
         rest_help = "Command in the form of <env> <command>. <env> is not " "required if --all is specified"
+        for command_parser in (init_parser, settings_parser, manage_parser):
+            command_parser.add_argument("-j", "--json", action="store_true")
         manage_parser.add_argument("--all", action="store_true", help=all_help)
         manage_parser.add_argument("command_rest", nargs="+", help=rest_help)
         manage_parser.add_argument("--no-color", action="store_true", help=("Don't color the output"))
@@ -411,7 +515,7 @@ class ZappaCLI:
             help="The qualifier (version or alias) of the lambda version to execute the command on. $LATEST if omitted.",
         )
 
-        # This is explicitly added here because this is the only subcommand that doesn't inherit from env_parser
+        # manage does not inherit from env_parser.
         # https://github.com/Miserlou/Zappa/issues/1002
         manage_parser.add_argument("-s", "--settings_file", help="The path to a Zappa settings file.")
         manage_parser.add_argument(
@@ -570,13 +674,10 @@ class ZappaCLI:
         args = parser.parse_args(argv)
         self.vargs = vars(args)
 
-        if args.color == "never":
-            disable_click_colors()
+        if self.json_output or is_color_disabled(args.color):
+            context.color = False
         elif args.color == "always":
-            # TODO: Support aggressive coloring like "--force-color" on all commands
-            pass
-        elif args.color == "auto":
-            pass
+            context.color = True
 
         # Parse the input
         # NOTE(rmoe): Special case for manage command
@@ -588,8 +689,7 @@ class ZappaCLI:
         # By having command_rest collect everything but --all we can split it
         # apart here instead of relying on argparse.
         if not args.command:
-            parser.print_help()
-            return
+            parser.error("Please supply a command.")
 
         if args.command == "manage" and not self.vargs.get("all"):
             self.stage_env = self.vargs["command_rest"].pop(0)
@@ -603,29 +703,30 @@ class ZappaCLI:
 
         # Progress bars and the PyPI update check only help a person watching a terminal.
         interactive = is_interactive()
-        self.disable_progress = self.vargs.get("disable_progress") or not interactive
-        if self.vargs.get("quiet"):
+        self.disable_progress = self.vargs.get("disable_progress") or self.json_output or not interactive
+        if self.vargs.get("quiet") and not self.json_output:
             self.silence()
 
-        # We don't have any settings yet, so make those first!
-        # (Settings-based interactions will fail
-        # before a project has been initialized.)
-        if self.command == "init":
-            try:
-                self.init()
-            except ClickException as e:
-                e.show()
-                sys.exit(e.exit_code)
-            return
+        if self.command == "shell" and self.json_output:
+            raise ZappaCLIError("The interactive shell cannot produce JSON.", code="unsupported_json")
 
         if self.command == "settings":
-            self.settings()
+            if self.settings():
+                raise ZappaCLIError("Failed to generate settings.", code="config_error")
             return
 
         # Offline: runs before the update check and before any boto3 session is created.
         if self.command == "validate":
             sys.exit(self.validate())
 
+        # Keep output from prompts, callbacks and third-party code out of the JSON stream.
+        redirect = self.json_output or self.command == "init"
+        with redirect_stdout(sys.stderr) if redirect else nullcontext():
+            result = self.init() if self.command == "init" else self._run_stages(parser, interactive)
+        if self.json_output:
+            _emit_json(result)
+
+    def _run_stages(self, parser, interactive):
         # Make sure there isn't a new version available
         if not self.vargs.get("json") and interactive:
             self.check_for_update()
@@ -650,13 +751,10 @@ class ZappaCLI:
             else:
                 stages.append(self.stage_env)
 
-        for stage in stages:
-            try:
-                self.dispatch_command(self.command, stage)
-            except ClickException as e:
-                # Discussion on exit codes: https://github.com/Miserlou/Zappa/issues/407
-                e.show()
-                sys.exit(e.exit_code)
+        results = {stage: self.dispatch_command(self.command, stage) for stage in stages}
+        if len(results) == 1:
+            return next(iter(results.values()))
+        return {"stages": results}
 
     def dispatch_command(self, command, stage):
         """
@@ -666,15 +764,14 @@ class ZappaCLI:
         self.check_stage_name(stage)
         self.api_stage = stage
 
-        if command not in ["status", "manage"]:
-            if not self.vargs.get("json", None):
-                click.echo(
-                    "Calling "
-                    + click.style(command, fg="green", bold=True)
-                    + " for stage "
-                    + click.style(self.api_stage, bold=True)
-                    + ".."
-                )
+        if command not in ["status", "manage"] and not self.json_output:
+            self._echo_status(
+                "Calling "
+                + click.style(command, fg="green", bold=True)
+                + " for stage "
+                + click.style(self.api_stage, bold=True)
+                + ".."
+            )
 
         # Explicitly define the app function.
         # Related: https://github.com/Miserlou/Zappa/issues/832
@@ -687,15 +784,13 @@ class ZappaCLI:
             settings = self._generate_settings_dict(stage=self.api_stage)
 
             # Write settings to zappa_settings.json
-            import json
-
             settings_file_path = Path("zappa_settings.json")
 
             with settings_file_path.open("w", encoding="utf8") as zappa_settings_file:
-                json_output = json.dumps(settings, sort_keys=True, indent=4)
+                json_output = std_json.dumps(settings, sort_keys=True, indent=4)
                 zappa_settings_file.write(json_output)
 
-            click.echo(
+            self._echo_status(
                 click.style("Created ", fg="green", bold=True)
                 + click.style("zappa_settings.json", bold=True)
                 + " with environment variables and defaults."
@@ -705,39 +800,34 @@ class ZappaCLI:
         try:
             self.load_settings(self.vargs.get("settings_file"))
         except ValueError as e:
-            if hasattr(e, "message"):
-                print("Error: {}".format(e.message))
-            else:
-                print(str(e))
-            sys.exit(-1)
+            raise ZappaCLIError(str(e), code="config_error") from e
         self.callback("settings")
 
         # Hand it off
         if command == "deploy":  # pragma: no cover
-            self.deploy(self.vargs["zip"], self.vargs["docker_image_uri"])
+            return self.deploy(self.vargs["zip"], self.vargs["docker_image_uri"])
         if command == "package":  # pragma: no cover
-            self.package(self.vargs["output"])
+            return self.package(self.vargs["output"])
         if command == "template":  # pragma: no cover
-            self.template(
+            return self.template(
                 self.vargs["lambda_arn"],
                 self.vargs["role_arn"],
                 output=self.vargs["output"],
                 json=self.vargs["json"],
             )
         elif command == "update":  # pragma: no cover
-            self.update(
+            return self.update(
                 self.vargs["zip"],
                 self.vargs["no_upload"],
                 self.vargs["docker_image_uri"],
             )
         elif command == "rollback":  # pragma: no cover
-            self.rollback(self.vargs["num_rollback"])
+            return self.rollback(self.vargs["num_rollback"])
         elif command == "invoke":  # pragma: no cover
             if not self.vargs.get("command_rest"):
-                print("Please enter the function to invoke.")
-                return
+                raise ZappaCLIError("Please enter the function to invoke.")
 
-            self.invoke(
+            return self.invoke(
                 self.vargs["command_rest"],
                 raw_python=self.vargs["raw"],
                 no_color=self.vargs["no_color"],
@@ -747,13 +837,10 @@ class ZappaCLI:
             )
         elif command == "manage":  # pragma: no cover
             if not self.vargs.get("command_rest"):
-                print("Please enter the management command to invoke.")
-                return
+                raise ZappaCLIError("Please enter the management command to invoke.")
 
             if not self.django_settings:
-                print("This command is for Django projects only!")
-                print("If this is a Django project, please define django_settings in your zappa_settings.")
-                return
+                raise ZappaCLIError("This command requires django_settings in your Zappa settings.")
 
             command_tail = self.vargs.get("command_rest")
             if len(command_tail) > 1:
@@ -761,7 +848,7 @@ class ZappaCLI:
             else:
                 command = command_tail[0]  # ex: zappa manage dev showmigrations admin
 
-            self.invoke(
+            return self.invoke(
                 command,
                 command="manage",
                 no_color=self.vargs["no_color"],
@@ -770,29 +857,29 @@ class ZappaCLI:
             )
 
         elif command == "tail":  # pragma: no cover
-            self.tail(
+            return self.tail(
                 colorize=(not self.vargs["no_color"]),
                 http=self.vargs["http"],
                 non_http=self.vargs["non_http"],
                 since=self.vargs["since"],
                 filter_pattern=self.vargs["filter"],
                 force_colorize=self.vargs["force_color"] or None,
-                keep_open=not self.vargs["disable_keep_open"],
+                keep_open=not self.json_output and not self.vargs["disable_keep_open"],
             )
         elif command == "undeploy":  # pragma: no cover
-            self.undeploy(no_confirm=self.vargs["yes"], remove_logs=self.vargs["remove_logs"])
+            return self.undeploy(no_confirm=self.vargs["yes"], remove_logs=self.vargs["remove_logs"])
         elif command == "schedule":  # pragma: no cover
-            self.schedule()
+            return self.schedule()
         elif command == "unschedule":  # pragma: no cover
-            self.unschedule()
+            return self.unschedule()
         elif command == "status":  # pragma: no cover
-            self.status(return_json=self.vargs["json"])
+            return self.status(return_json=self.vargs["json"])
         elif command == "certify":  # pragma: no cover
-            self.certify(no_confirm=self.vargs["yes"], manual=self.vargs["manual"])
+            return self.certify(no_confirm=self.vargs["yes"], manual=self.vargs["manual"])
         elif command == "shell":  # pragma: no cover
-            self.shell()
+            return self.shell()
         elif command == "save-python-settings-file":  # pragma: no cover
-            self.save_python_settings_file(self.vargs["output_path"])
+            return self.save_python_settings_file(self.vargs["output_path"])
 
     ##
     # The Commands
@@ -800,7 +887,7 @@ class ZappaCLI:
 
     def save_python_settings_file(self, output_path=None):
         settings_path = output_path or "zappa_settings.py"
-        print("Generating Zappa settings Python file and saving to {}".format(settings_path))
+        self._echo_status("Generating Zappa settings Python file and saving to {}".format(settings_path))
         if not settings_path.endswith("zappa_settings.py"):
             raise ValueError("Settings file must be named zappa_settings.py")
         # save-python-settings-file is only used for Docker-based deployments,
@@ -809,6 +896,7 @@ class ZappaCLI:
         zappa_settings_s = self.get_zappa_settings_string()
         with open(settings_path, "w") as f_out:
             f_out.write(zappa_settings_s)
+        return {"stage": self.api_stage, "output_path": settings_path}
 
     def package(self, output=None):
         """
@@ -828,7 +916,17 @@ class ZappaCLI:
         # Create the Lambda Zip
         self.create_package(output)
         self.callback("zip")
-        size = human_size(os.path.getsize(self.zip_path))
+        size_bytes = os.path.getsize(self.zip_path)
+        if self.json_output:
+            archive = self._get_slim_handler_archive_name() if self.stage_config.get("slim_handler") else None
+            return {
+                "stage": self.api_stage,
+                "package_path": self.zip_path,
+                "handler_path": self.handler_path if archive else None,
+                "size_bytes": size_bytes,
+                "slim_handler_archive": archive,
+            }
+        size = human_size(size_bytes)
         click.echo(
             click.style("Package created", fg="green", bold=True)
             + ": "
@@ -878,14 +976,13 @@ class ZappaCLI:
             template_file = self.lambda_name + "-template-" + str(int(time.time())) + ".json"
         else:
             template_file = output
+        template_json = template.to_json(indent=None, separators=(",", ":"))
         with open(template_file, "wb") as out:
-            out.write(bytes(template.to_json(indent=None, separators=(",", ":")), "utf-8"))
+            out.write(template_json.encode("utf-8"))
 
-        if not json:
-            click.echo(click.style("Template created", fg="green", bold=True) + ": " + click.style(template_file, bold=True))
-        else:
-            with open(template_file, "r") as out:
-                print(out.read())
+        if json:
+            return std_json.loads(template_json)
+        click.echo(click.style("Template created", fg="green", bold=True) + ": " + click.style(template_file, bold=True))
 
     def deploy(self, source_zip=None, docker_image_uri=None):
         """
@@ -902,7 +999,7 @@ class ZappaCLI:
                 try:
                     self.zappa.create_iam_roles()
                 except botocore.client.ClientError as ce:
-                    raise ClickException(
+                    raise _aws_error(
                         click.style("Failed", fg="red")
                         + " to "
                         + click.style("manage IAM roles", bold=True)
@@ -937,12 +1034,15 @@ class ZappaCLI:
         # Make sure this isn't already deployed.
         deployed_versions = self.zappa.get_lambda_function_versions(self.lambda_name)
         if len(deployed_versions) > 0:
-            raise ClickException(
+            raise ZappaCLIError(
                 "This application is "
                 + click.style("already deployed", fg="red")
                 + " - did you mean to call "
                 + click.style("update", bold=True)
-                + "?"
+                + "?",
+                EXIT_STATE_ERROR,
+                "already_deployed",
+                f"Run 'zappa update {self.api_stage}' instead.",
             )
 
         if not source_zip and not docker_image_uri:
@@ -964,7 +1064,7 @@ class ZappaCLI:
                 disable_progress=self.disable_progress,
             )
             if not success:  # pragma: no cover
-                raise ClickException("Unable to upload to S3. Quitting.")
+                raise _aws_error("Unable to upload to S3. Quitting.")
 
             # If using a slim handler, upload it to S3 and tell lambda to use this slim handler zip
             if self.stage_config.get("slim_handler", False):
@@ -975,7 +1075,7 @@ class ZappaCLI:
                     disable_progress=self.disable_progress,
                 )
                 if not success:  # pragma: no cover
-                    raise ClickException("Unable to upload handler to S3. Quitting.")
+                    raise _aws_error("Unable to upload handler to S3. Quitting.")
 
                 # Copy the project zip to the current project zip
                 current_project_name = self._get_slim_handler_archive_name()
@@ -985,7 +1085,7 @@ class ZappaCLI:
                     bucket_name=self.s3_bucket_name,
                 )
                 if not success:  # pragma: no cover
-                    raise ClickException("Unable to copy the zip to be the current project. Quitting.")
+                    raise _aws_error("Unable to copy the zip to be the current project. Quitting.")
 
                 handler_file = self.handler_path
             else:
@@ -994,7 +1094,9 @@ class ZappaCLI:
         # Fixes https://github.com/Miserlou/Zappa/issues/613
         try:
             self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
-        except botocore.client.ClientError:
+        except botocore.client.ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise
             # Register the Lambda function with that zip as the source
             # You'll also need to define the path to your lambda_handler code.
             # Prepare EFS config for Lambda API (list of {Arn, LocalMountPath})
@@ -1057,12 +1159,13 @@ class ZappaCLI:
             )
             self.zappa.deploy_lambda_alb(**kwargs)
 
+        function_url = None
         if self.use_function_url:
             kwargs = dict(
                 function_name=self.lambda_arn,
                 function_url_config=self.function_url_config,
             )
-            self.zappa.deploy_lambda_function_url(**kwargs)
+            function_url = self.zappa.deploy_lambda_function_url(**kwargs).get("FunctionUrl")
 
         if self.use_apigateway:
             # Create and configure the API Gateway
@@ -1133,12 +1236,32 @@ class ZappaCLI:
 
         self.callback("post")
 
-        click.echo(deployment_string)
+        return self._deployment_result(deployment_string, endpoint_url, function_url)
 
-        if self.use_websocket:
-            ws_url = self.zappa.get_websocket_url(self.lambda_name, self.api_stage)
+    def _deployment_result(self, summary, endpoint_url, function_url):
+        ws_url = self.zappa.get_websocket_url(self.lambda_name, self.api_stage) if self.use_websocket else None
+        if not self.json_output:
+            click.echo(summary)
             if ws_url:
                 click.echo("WebSocket URL: " + click.style(ws_url, bold=True))
+        return {
+            "stage": self.api_stage,
+            "function_name": self.lambda_name,
+            "function_arn": self.lambda_arn,
+            "version": self.zappa.last_published_version,
+            "api_url": endpoint_url or None,
+            "function_url": function_url,
+            "websocket_url": ws_url,
+        }
+
+    def _function_configuration(self):
+        try:
+            response = self.zappa.lambda_client.get_function(FunctionName=self.lambda_name)
+        except (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError) as exc:
+            raise self._classify_exception(exc) from exc
+        if not response or not response.get("Configuration"):
+            raise self._not_deployed()
+        return response["Configuration"]
 
     def update(self, source_zip=None, no_upload=False, docker_image_uri=None):
         """
@@ -1157,32 +1280,12 @@ class ZappaCLI:
                 self.execute_prebuild_script()
 
             # Temporary version check
-            try:
-                updated_time = 1472581018
-                function_response = self.zappa.lambda_client.get_function(FunctionName=self.lambda_name)
-                conf = function_response["Configuration"]
-                last_updated = parser.parse(conf["LastModified"])
-                last_updated_unix = time.mktime(last_updated.timetuple())
-            except botocore.exceptions.BotoCoreError as e:
-                click.echo(click.style(type(e).__name__, fg="red") + ": " + e.args[0])
-                sys.exit(-1)
-            # https://github.com/zappa/Zappa/issues/1313
-            except botocore.exceptions.ClientError as e:
-                click.echo(click.style(type(e).__name__, fg="red") + ": " + e.args[0])
-                sys.exit(-1)
-            except Exception:
-                click.echo(
-                    click.style("Warning!", fg="red")
-                    + " Couldn't get function "
-                    + self.lambda_name
-                    + " in "
-                    + self.zappa.aws_region
-                    + " - have you deployed yet?"
-                )
-                sys.exit(-1)
-
+            updated_time = 1472581018
+            conf = self._function_configuration()
+            last_updated = parser.parse(conf["LastModified"])
+            last_updated_unix = time.mktime(last_updated.timetuple())
             if last_updated_unix <= updated_time:
-                click.echo(
+                self._echo_status(
                     click.style("Warning!", fg="red")
                     + " You may have upgraded Zappa since deploying this application. You will need to "
                     + click.style("redeploy", bold=True)
@@ -1193,21 +1296,8 @@ class ZappaCLI:
             if self.manage_roles:
                 try:
                     self.zappa.create_iam_roles()
-                except botocore.client.ClientError:
-                    click.echo(click.style("Failed", fg="red") + " to " + click.style("manage IAM roles", bold=True) + "!")
-                    click.echo(
-                        "You may "
-                        + click.style("lack the necessary AWS permissions", bold=True)
-                        + " to automatically manage a Zappa execution role."
-                    )
-                    click.echo(
-                        "To fix this, see here: "
-                        + click.style(
-                            "https://github.com/Zappa/Zappa#custom-aws-iam-roles-and-policies-for-deployment",
-                            bold=True,
-                        )
-                    )
-                    sys.exit(-1)
+                except botocore.client.ClientError as exc:
+                    raise _aws_error(f"Failed to manage IAM roles: {exc}") from exc
 
             # Create or resolve EFS configurations
             if self.efs_config:
@@ -1235,7 +1325,7 @@ class ZappaCLI:
                     disable_progress=self.disable_progress,
                 )
                 if not success:  # pragma: no cover
-                    raise ClickException("Unable to upload project to S3. Quitting.")
+                    raise _aws_error("Unable to upload project to S3. Quitting.")
 
                 # If using a slim handler, upload it to S3 and tell lambda to use this slim handler zip
                 if self.stage_config.get("slim_handler", False):
@@ -1246,7 +1336,7 @@ class ZappaCLI:
                         disable_progress=self.disable_progress,
                     )
                     if not success:  # pragma: no cover
-                        raise ClickException("Unable to upload handler to S3. Quitting.")
+                        raise _aws_error("Unable to upload handler to S3. Quitting.")
 
                     # Copy the project zip to the current project zip
                     current_project_name = self._get_slim_handler_archive_name()
@@ -1256,7 +1346,7 @@ class ZappaCLI:
                         bucket_name=self.s3_bucket_name,
                     )
                     if not success:  # pragma: no cover
-                        raise ClickException("Unable to copy the zip to be the current project. Quitting.")
+                        raise _aws_error("Unable to copy the zip to be the current project. Quitting.")
 
                     handler_file = self.handler_path
                 else:
@@ -1381,12 +1471,13 @@ class ZappaCLI:
         else:
             endpoint_url = None
 
+        function_url = None
         if self.use_function_url:
             kwargs = dict(
                 function_name=self.lambda_arn,
                 function_url_config=self.function_url_config,
             )
-            self.zappa.update_lambda_function_url(**kwargs)
+            function_url = self.zappa.update_lambda_function_url(**kwargs).get("FunctionUrl")
         else:
             self.zappa.delete_lambda_function_url(self.lambda_arn)
 
@@ -1401,7 +1492,7 @@ class ZappaCLI:
         if endpoint_url and "https://" not in endpoint_url:
             endpoint_url = "https://" + endpoint_url
 
-        if self.base_path:
+        if endpoint_url and self.base_path:
             endpoint_url += "/" + self.base_path
 
         deployed_string = "Your updated Zappa deployment is " + click.style("live", fg="green", bold=True) + "!"
@@ -1422,30 +1513,34 @@ class ZappaCLI:
                 elif endpoint_url:
                     self.touch_endpoint(endpoint_url)
 
-        click.echo(deployed_string)
-
-        if self.use_websocket:
-            ws_url = self.zappa.get_websocket_url(self.lambda_name, self.api_stage)
-            if ws_url:
-                click.echo("WebSocket URL: " + click.style(ws_url, bold=True))
+        return self._deployment_result(deployed_string, endpoint_url, function_url)
 
     def rollback(self, revision):
         """
         Rollsback the currently deploy lambda code to a previous revision.
         """
 
-        print("Rolling back..")
+        self._echo_status("Rolling back..")
 
         try:
-            self.zappa.rollback_lambda_function_version(
+            arn = self.zappa.rollback_lambda_function_version(
                 self.lambda_name,
                 versions_back=revision,
                 snap_start=self.snap_start,
                 provisioned_concurrency=self.provisioned_concurrency,
             )
         except ValueError as e:
-            raise ClickException(str(e))
-        print("Done!")
+            raise ZappaCLIError(str(e)) from e
+        if not arn:
+            raise _aws_error("Rollback aborted. Check the requested revision and available versions.")
+        self._echo_status("Done!")
+        return {
+            "stage": self.api_stage,
+            "function_name": self.lambda_name,
+            "function_arn": arn,
+            "versions_back": revision,
+            "version": self.zappa.last_published_version,
+        }
 
     def tail(
         self,
@@ -1463,40 +1558,40 @@ class ZappaCLI:
         if keep_open, do so repeatedly, printing any new logs
         """
 
-        try:
-            since_stamp = string_to_timestamp(since)
+        since_stamp = string_to_timestamp(since)
 
-            last_since = since_stamp
-            while True:
-                new_logs = self.zappa.fetch_logs(
-                    self.lambda_name,
-                    start_time=since_stamp,
-                    limit=limit,
-                    filter_pattern=filter_pattern,
-                )
+        last_since = since_stamp
+        while True:
+            new_logs = self.zappa.fetch_logs(
+                self.lambda_name,
+                start_time=since_stamp,
+                limit=limit,
+                filter_pattern=filter_pattern,
+            )
 
-                new_logs = [e for e in new_logs if e["timestamp"] > last_since]
-                self.print_logs(new_logs, colorize, http, non_http, force_colorize)
+            new_logs = [e for e in new_logs if e["timestamp"] > last_since]
+            if self.json_output:
+                logs = [
+                    {"timestamp": log["timestamp"], "message": click.unstyle(log["message"])}
+                    for log in self._filtered_logs(new_logs, http, non_http)
+                ]
+                return {"stage": self.api_stage, "function_name": self.lambda_name, "logs": logs}
+            self.print_logs(new_logs, colorize, http, non_http, force_colorize)
 
-                if not keep_open:
-                    break
-                if new_logs:
-                    last_since = new_logs[-1]["timestamp"]
-                time.sleep(1)
-        except KeyboardInterrupt:  # pragma: no cover
-            # Die gracefully
-            try:
-                sys.exit(0)
-            except SystemExit:
-                os._exit(130)
+            if not keep_open:
+                break
+            if new_logs:
+                last_since = new_logs[-1]["timestamp"]
+            time.sleep(1)
 
     def undeploy(self, no_confirm=False, remove_logs=False):
         """
         Tear down an existing deployment.
         """
 
+        result = {"stage": self.api_stage, "function_name": self.lambda_name, "undeployed": False, "removed_logs": False}
         if not self._confirm("undeploy", "Are you sure you want to undeploy? [y/n] ", auto_confirm=no_confirm):
-            return
+            return result
 
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
@@ -1525,7 +1620,7 @@ class ZappaCLI:
         # redeploy does not load stale code. See issue #1341.
         if self.stage_config.get("slim_handler", False):
             current_project_name = self._get_slim_handler_archive_name()
-            click.echo("Removing slim_handler project archive from S3: " + click.style(current_project_name, bold=True))
+            self._echo_status("Removing slim_handler project archive from S3: " + click.style(current_project_name, bold=True))
             self.zappa.remove_from_s3(current_project_name, self.s3_bucket_name)
             for archive, _ in self._get_slim_handler_versioned_archives():
                 self.zappa.remove_from_s3(archive, self.s3_bucket_name)
@@ -1545,10 +1640,11 @@ class ZappaCLI:
                 has_auto_created = False
 
             if has_auto_created:
-                click.echo("Deleting auto-created EFS resources...")
+                self._echo_status("Deleting auto-created EFS resources...")
                 self.zappa.delete_efs(self.lambda_name)
 
-        click.echo(click.style("Done", fg="green", bold=True) + "!")
+        self._echo_status(click.style("Done", fg="green", bold=True) + "!")
+        return dict(result, undeployed=True, removed_logs=remove_logs)
 
     def update_cognito_triggers(self):
         """
@@ -1576,18 +1672,14 @@ class ZappaCLI:
         """
         events = self.stage_config.get("events", [])
 
-        if events:
-            if not isinstance(events, list):  # pragma: no cover
-                print("Events must be supplied as a list.")
-                return
+        if not isinstance(events, list):  # pragma: no cover
+            raise ZappaCLIError("Events must be supplied as a list.")
+        events = events.copy()
 
         for event in events:
             self.collision_warning(event.get("function"))
 
         if self.stage_config.get("keep_warm", True):
-            if not events:
-                events = []
-
             keep_warm_rate = self.stage_config.get("keep_warm_expression", "rate(4 minutes)")
             events.append(
                 {
@@ -1599,30 +1691,20 @@ class ZappaCLI:
             )
 
         if events:
-            try:
-                function_response = self.zappa.lambda_client.get_function(FunctionName=self.lambda_name)
-            except botocore.exceptions.ClientError:  # pragma: no cover
-                click.echo(
-                    click.style("Function does not exist", fg="yellow")
-                    + ", please "
-                    + click.style("deploy", bold=True)
-                    + "first. Ex:"
-                    + click.style("zappa deploy {}.".format(self.api_stage), bold=True)
-                )
-                sys.exit(-1)
-
-            print("Scheduling..")
+            configuration = self._function_configuration()
+            self._echo_status("Scheduling..")
             self.zappa.schedule_events(
-                lambda_arn=function_response["Configuration"]["FunctionArn"],
+                lambda_arn=configuration["FunctionArn"],
                 lambda_name=self.lambda_name,
                 events=events,
             )
 
+        topic_arn = None
         # Add async tasks SNS
         if self.stage_config.get("async_source", None) == "sns" and self.stage_config.get("async_resources", True):
             self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
             topic_arn = self.zappa.create_async_sns_topic(lambda_name=self.lambda_name, lambda_arn=self.lambda_arn)
-            click.echo("SNS Topic created: %s" % topic_arn)
+            self._echo_status("SNS Topic created: %s" % topic_arn)
 
         # Add async tasks DynamoDB
         table_name = self.stage_config.get("async_response_table", False)
@@ -1631,20 +1713,27 @@ class ZappaCLI:
         if table_name and self.stage_config.get("async_resources", True):
             created, response_table = self.zappa.create_async_dynamodb_table(table_name, read_capacity, write_capacity)
             if created:
-                click.echo("DynamoDB table created: %s" % table_name)
+                self._echo_status("DynamoDB table created: %s" % table_name)
             else:
-                click.echo("DynamoDB table exists: %s" % table_name)
+                self._echo_status("DynamoDB table exists: %s" % table_name)
                 provisioned_throughput = response_table["Table"]["ProvisionedThroughput"]
                 if (
                     provisioned_throughput["ReadCapacityUnits"] != read_capacity
                     or provisioned_throughput["WriteCapacityUnits"] != write_capacity
                 ):
-                    click.echo(
+                    self._echo_status(
                         click.style(
                             "\nWarning! Existing DynamoDB table ({}) does not match configured capacity.\n".format(table_name),
                             fg="red",
                         )
                     )
+        return {
+            "stage": self.api_stage,
+            "function_name": self.lambda_name,
+            "events": events,
+            "sns_topic_arn": topic_arn,
+            "dynamodb_table": table_name or None,
+        }
 
     def unschedule(self):
         """
@@ -1656,20 +1745,12 @@ class ZappaCLI:
         events = self.stage_config.get("events", [])
 
         if not isinstance(events, list):  # pragma: no cover
-            print("Events must be supplied as a list.")
-            return
+            raise ZappaCLIError("Events must be supplied as a list.")
 
-        function_arn = None
-        try:
-            function_response = self.zappa.lambda_client.get_function(FunctionName=self.lambda_name)
-            function_arn = function_response["Configuration"]["FunctionArn"]
-        except botocore.exceptions.ClientError:  # pragma: no cover
-            raise ClickException(
-                "Function does not exist, you should deploy first. Ex: zappa deploy {}. "
-                "Proceeding to unschedule CloudWatch based events.".format(self.api_stage)
-            )
+        function_arn = self._function_configuration()["FunctionArn"]
+        removed_arns = []
 
-        print("Unscheduling..")
+        self._echo_status("Unscheduling..")
         self.zappa.unschedule_events(
             lambda_name=self.lambda_name,
             lambda_arn=function_arn,
@@ -1679,7 +1760,13 @@ class ZappaCLI:
         # Remove async task SNS
         if self.stage_config.get("async_source", None) == "sns" and self.stage_config.get("async_resources", True):
             removed_arns = self.zappa.remove_async_sns_topic(self.lambda_name)
-            click.echo("SNS Topic removed: %s" % ", ".join(removed_arns))
+            self._echo_status("SNS Topic removed: %s" % ", ".join(removed_arns))
+        return {
+            "stage": self.api_stage,
+            "function_name": self.lambda_name,
+            "unscheduled": True,
+            "removed_sns_topics": removed_arns,
+        }
 
     def invoke(
         self, function_name, raw_python=False, command=None, no_color=False, client_context=None, qualifier=None, payload=None
@@ -1699,10 +1786,8 @@ class ZappaCLI:
             command = {key: function_name}
 
         if payload:
-            import json as json_module
-
             try:
-                payload_dict = json_module.loads(payload)
+                payload_dict = std_json.loads(payload)
             except (ValueError, TypeError) as e:
                 raise ClickException("--payload must be valid JSON: {}".format(e))
             if not isinstance(payload_dict, dict):
@@ -1711,23 +1796,40 @@ class ZappaCLI:
 
         client_context = base64.b64encode(client_context.encode("utf-8")).decode("utf-8") if client_context else None
 
-        # Can't use hjson
-        import json as json
-
         response = self.zappa.invoke_lambda_function(
             self.lambda_name,
-            json.dumps(command),
+            std_json.dumps(command),
             invocation_type="RequestResponse",
             client_context=client_context,
             qualifier=qualifier,
         )
 
-        print(self.format_lambda_response(response, not no_color))
-
-        # For a successful request FunctionError is not in response.
-        # https://github.com/Miserlou/Zappa/pull/1254/
+        if not self.json_output:
+            stream = sys.stderr if "FunctionError" in response else sys.stdout
+            print(self.format_lambda_response(response, not no_color), file=stream)
         if "FunctionError" in response:
-            raise ClickException("{} error occurred while invoking command.".format(response["FunctionError"]))
+            raise ZappaCLIError(
+                f"{response['FunctionError']} error occurred while invoking command.", EXIT_AWS_ERROR, "function_error"
+            )
+        if self.json_output:
+            payload = response.get("Payload")
+            if hasattr(payload, "read"):
+                payload = payload.read()
+            if isinstance(payload, bytes):
+                payload = payload.decode(errors="replace")
+            if isinstance(payload, str):
+                try:
+                    payload = std_json.loads(payload)
+                except ValueError:
+                    pass
+            log = base64.b64decode(response.get("LogResult", "")).decode(errors="replace")
+            return {
+                "stage": self.api_stage,
+                "function_name": self.lambda_name,
+                "status_code": response.get("StatusCode"),
+                "payload": payload,
+                "log": click.unstyle(log),
+            }
 
     def format_lambda_response(self, response, colorize=True):
         if "LogResult" in response:
@@ -1737,11 +1839,12 @@ class ZappaCLI:
             except UnicodeDecodeError:
                 return logresult_bytes
             else:
-                if colorize and sys.stdout.isatty():
+                color = (self.vargs or {}).get("color", "auto")
+                if colorize and not is_color_disabled(color) and (color == "always" or sys.stdout.isatty()):
                     formatted = self.format_invoke_command(decoded)
                     return self.colorize_invoke_command(formatted)
                 else:
-                    return decoded
+                    return click.unstyle(decoded)
         else:
             return response
 
@@ -1833,17 +1936,11 @@ class ZappaCLI:
         lambda_versions = self.zappa.get_lambda_function_versions(self.lambda_name)
 
         if not lambda_versions:
-            raise ClickException(
-                click.style(
-                    "No Lambda %s detected in %s - have you deployed yet?" % (self.lambda_name, self.zappa.aws_region),
-                    fg="red",
-                )
-            )
+            raise self._not_deployed()
 
         status_dict = collections.OrderedDict()
         status_dict["Lambda Versions"] = len(lambda_versions)
-        function_response = self.zappa.lambda_client.get_function(FunctionName=self.lambda_name)
-        conf = function_response["Configuration"]
+        conf = self._function_configuration()
         self.lambda_arn = conf["FunctionArn"]
         status_dict["Lambda Name"] = self.lambda_name
         status_dict["Lambda ARN"] = self.lambda_arn
@@ -1945,9 +2042,7 @@ class ZappaCLI:
             status_dict["Events"].append(event_dict)
 
         if return_json:
-            # Putting the status in machine readable format
-            # https://github.com/Miserlou/Zappa/issues/407
-            print(json.dumpsJSON(status_dict))
+            return status_dict
         else:
             click.echo("Status for " + click.style(self.lambda_name, bold=True) + ": ")
             for k, v in status_dict.items():
@@ -1999,7 +2094,7 @@ class ZappaCLI:
         """
         reason = get_noninteractive_reason()
         if reason:
-            raise ClickException(f"{fallback} (non-interactive session detected: {reason})")
+            raise ZappaCLIError(f"{fallback} (non-interactive session detected: {reason})", hint=fallback)
 
     def _prompt(self, message: str, fallback: str) -> str:
         """
@@ -2158,7 +2253,7 @@ class ZappaCLI:
         Testing these inputs requires monkeypatching with mock, which isn't pretty.
         """
 
-        # Make sure we're in a venv.
+        self._require_interactive(INIT_NONINTERACTIVE_HINT)
         self.check_venv()
 
         # Ensure that we don't already have a zappa_settings file.
@@ -2167,9 +2262,6 @@ class ZappaCLI:
             raise ClickException(
                 "This project already has a " + click.style("{0!s} file".format(settings_file), fg="red", bold=True) + "!"
             )
-
-        # Fail before the first question when nobody can answer it.
-        self._require_interactive(INIT_NONINTERACTIVE_HINT)
 
         # Explain system.
         click.echo(
@@ -2317,9 +2409,7 @@ class ZappaCLI:
                 }
                 zappa_settings.update(g_env)
 
-        import json as json  # hjson is fine for loading, not fine for writing.
-
-        zappa_settings_json = json.dumps(zappa_settings, sort_keys=True, indent=4)
+        zappa_settings_json = std_json.dumps(zappa_settings, sort_keys=True, indent=4)
 
         click.echo("\nOkay, here's your " + click.style("zappa_settings.json", bold=True) + ":\n")
         click.echo(click.style(zappa_settings_json, fg="yellow", bold=False))
@@ -2327,7 +2417,7 @@ class ZappaCLI:
         confirm = self._get_init_confirm()
         if confirm[0] not in ["y", "Y", "yes", "YES"]:
             click.echo("" + click.style("Sorry", bold=True, fg="red") + " to hear that! Please init again.")
-            return
+            return {"settings_file": settings_file, "stages": [], "created": False}
 
         # Write
         with settings_file_filepath.open("w", encoding="utf8") as zappa_settings_file:
@@ -2373,7 +2463,7 @@ class ZappaCLI:
         click.echo("\nEnjoy!,")
         click.echo(" ~ Team " + click.style("Zappa", bold=True) + "!")
 
-        return
+        return {"settings_file": settings_file, "stages": list(zappa_settings), "created": True}
 
     def _parse_config_value(self, value: str) -> Union[bool, int, str, dict, list]:
         """
@@ -2385,8 +2475,8 @@ class ZappaCLI:
         # Try JSON parsing first (handles dicts, arrays, and JSON primitives)
         if value.startswith("{") or value.startswith("["):
             try:
-                return json.loads(value)
-            except json.JSONDecodeError:
+                return hjson.loads(value)
+            except ValueError:
                 pass  # Fall through to other parsing
 
         # Handle booleans
@@ -2481,25 +2571,12 @@ class ZappaCLI:
         """
         Create zappa_settings.json configuration with optional command-line arguments and environment variables.
         """
-        import json
-
-        # Use the shared settings generation method
-        try:
-            config_args = self.vargs.get("config")
-            settings = self._generate_settings_dict(config_args=config_args)
-        except ValueError as e:
-            click.echo(f"Error: {e}", err=True)
-            return 1
-
-        # Output JSON to stdout with sorted keys
-        try:
-            json_output = json.dumps(settings, indent=4, sort_keys=True)
-            click.echo(json_output)
-        except Exception as e:
-            click.echo(f"Error: Failed to generate JSON output: {e}", err=True)
-            return 1
-
-        return 0
+        settings = self._generate_settings_dict(config_args=self.vargs.get("config"))
+        if self.json_output:
+            _emit_json(settings)
+        else:
+            click.echo(std_json.dumps(settings, indent=4, sort_keys=True, allow_nan=False))
+        return EXIT_SUCCESS
 
     def _collect_validation_problems(self) -> List[SettingsProblem]:
         """
@@ -2562,7 +2639,7 @@ class ZappaCLI:
         errors = [p for p in problems if p.level == "error"]
         warnings = [p for p in problems if p.level == "warning"]
 
-        if (self.vargs or {}).get("json"):
+        if self.json_output:
 
             def as_dict(problem: SettingsProblem) -> dict:
                 return {"stage": problem.stage, "key": problem.key, "message": problem.message, "hint": problem.hint}
@@ -2572,8 +2649,8 @@ class ZappaCLI:
                 "errors": [as_dict(p) for p in errors],
                 "warnings": [as_dict(p) for p in warnings],
             }
-            click.echo(json.dumpsJSON(result, indent=4))
-            return 1 if errors else 0
+            _emit_json(result)
+            return EXIT_USER_ERROR if errors else EXIT_SUCCESS
 
         for problem in problems:
             prefix = f"[{problem.stage}] " if problem.stage else ""
@@ -2584,9 +2661,9 @@ class ZappaCLI:
         summary = f"{len(errors)} error(s), {len(warnings)} warning(s)."
         if errors:
             click.echo(click.style("Settings are invalid: ", fg="red", bold=True) + summary)
-            return 1
+            return EXIT_USER_ERROR
         click.echo(click.style("Settings are valid: ", fg="green", bold=True) + summary)
-        return 0
+        return EXIT_SUCCESS
 
     def certify(self, no_confirm=True, manual=False):
         """
@@ -2598,19 +2675,14 @@ class ZappaCLI:
                 "Can't certify a domain without " + click.style("domain", fg="red", bold=True) + " configured!"
             )
 
+        result = {"stage": self.api_stage, "domain": self.domain, "certified": False, "manual": manual}
         if not self._confirm("certify", "Are you sure you want to certify? [y/n] ", auto_confirm=no_confirm):
-            return
+            return result
 
         # Make sure this isn't already deployed.
         deployed_versions = self.zappa.get_lambda_function_versions(self.lambda_name)
         if len(deployed_versions) == 0:
-            raise ClickException(
-                "This application "
-                + click.style("isn't deployed yet", fg="red")
-                + " - did you mean to call "
-                + click.style("deploy", bold=True)
-                + "?"
-            )
+            raise self._not_deployed()
 
         account_key_location = self.stage_config.get("lets_encrypt_key", None)
         cert_location = self.stage_config.get("certificate", None)
@@ -2671,7 +2743,7 @@ class ZappaCLI:
             with open(cert_chain_location) as f:
                 certificate_chain = f.read()
 
-        click.echo("Certifying domain " + click.style(self.domain, fg="green", bold=True) + "..")
+        self._echo_status("Certifying domain " + click.style(self.domain, fg="green", bold=True) + "..")
 
         # Get cert and update domain.
 
@@ -2679,7 +2751,9 @@ class ZappaCLI:
         if not cert_location and not cert_arn:
             from .letsencrypt import get_cert_and_update_domain
 
-            cert_success = get_cert_and_update_domain(self.zappa, self.lambda_name, self.api_stage, self.domain, manual)
+            cert_success = get_cert_and_update_domain(
+                self.zappa, self.lambda_name, self.api_stage, self.domain, manual, print_certificate=not self.json_output
+            )
 
         # Custom SSL / ACM
         else:
@@ -2699,7 +2773,7 @@ class ZappaCLI:
                     )
                     if route53:
                         self.zappa.update_route53_records(self.domain, dns_name)
-                    print(
+                    self._echo_status(
                         "Created a new domain name with supplied certificate. "
                         "Please note that it can take up to 40 minutes for this domain to be "
                         "created and propagated through AWS, but it requires no further work on your part."
@@ -2725,22 +2799,22 @@ class ZappaCLI:
                 dns_name = self.zappa.update_lambda_function_url_domains(
                     self.lambda_arn, self.function_url_domains, cert_arn, self.function_url_cloudfront_config
                 )
+                if not dns_name:
+                    raise _aws_error("Failed to configure the function URL domain.")
                 if route53:
                     for domain in self.function_url_domains:
                         self.zappa.update_route53_records(domain, dns_name)
-                print(
+                self._echo_status(
                     "Created a new domain name with supplied certificate. "
                     "Please note that it can take up to 40 minutes for this domain to be "
                     "created and propagated through AWS, but it requires no further work on your part."
                 )
             cert_success = True
 
-        if cert_success:
-            click.echo("Certificate " + click.style("updated", fg="green", bold=True) + "!")
-        else:
-            click.echo(click.style("Failed", fg="red", bold=True) + " to generate or install certificate! :(")
-            click.echo("\n==============\n")
-            shamelessly_promote()
+        if not cert_success:
+            raise _aws_error("Failed to generate or install certificate!")
+        self._echo_status("Certificate " + click.style("updated", fg="green", bold=True) + "!")
+        return dict(result, certified=True)
 
     ##
     # Shell
@@ -2749,7 +2823,7 @@ class ZappaCLI:
         """
         Spawn a debug shell.
         """
-        click.echo(
+        self._echo_status(
             click.style("NOTICE!", fg="yellow", bold=True)
             + " This is a "
             + click.style("local", fg="green", bold=True)
@@ -2821,19 +2895,19 @@ class ZappaCLI:
         try:
             updateable = check_new_version_available(__version__)
             if updateable:
-                click.echo(
+                self._echo_status(
                     click.style("Important!", fg="yellow", bold=True)
                     + " A new version of "
                     + click.style("Zappa", bold=True)
                     + " is available!"
                 )
-                click.echo("Upgrade with: " + click.style("pip install zappa --upgrade", bold=True))
-                click.echo(
+                self._echo_status("Upgrade with: " + click.style("pip install zappa --upgrade", bold=True))
+                self._echo_status(
                     "Visit the project page on GitHub to see the latest changes: "
                     + click.style("https://github.com/Zappa/Zappa", bold=True)
                 )
         except Exception as e:  # pragma: no cover
-            print(e)
+            self._echo_status(e)
             return
 
     def warn_settings_problems(self):
@@ -3059,7 +3133,7 @@ class ZappaCLI:
         if self.app_function:
             self.collision_warning(self.app_function)
             if self.app_function[-3:] == ".py":
-                click.echo(
+                self._echo_status(
                     click.style("Warning!", fg="red", bold=True)
                     + " Your app_function is pointing to a "
                     + click.style("file and not a function", bold=True)
@@ -3132,7 +3206,7 @@ class ZappaCLI:
             else:
                 with open(settings_file) as json_file:
                     try:
-                        self.zappa_settings = json.load(json_file)
+                        self.zappa_settings = hjson.load(json_file)
                     except ValueError:  # pragma: no cover
                         raise ValueError("Unable to load the Zappa settings JSON. It may be malformed.")
 
@@ -3214,7 +3288,7 @@ class ZappaCLI:
             # Warn if this is too large for Lambda.
             file_stats = os.stat(self.zip_path)
             if file_stats.st_size > 52428800:  # pragma: no cover
-                print(
+                self._echo_status(
                     "\n\nWarning: Application zip package is likely to be too large for AWS Lambda. "
                     'Try setting "slim_handler" to true in your Zappa settings file.\n\n'
                 )
@@ -3415,8 +3489,8 @@ class ZappaCLI:
                     os.remove(self.zip_path)
                 if self.handler_path and os.path.isfile(self.handler_path):
                     os.remove(self.handler_path)
-            except Exception:  # pragma: no cover
-                sys.exit(-1)
+            except Exception as exc:  # pragma: no cover
+                self._echo_status(f"Warning! Failed to remove local package: {exc}")
 
     def remove_uploaded_zip(self):
         """
@@ -3435,7 +3509,7 @@ class ZappaCLI:
                     for archive, _ in archives[: -self.num_retained_versions]:
                         self.zappa.remove_from_s3(archive, self.s3_bucket_name)
                 else:
-                    click.echo(
+                    self._echo_status(
                         click.style("Warning!", fg="red", bold=True)
                         + " num_retained_versions is null, so no slim_handler project archives will be deleted"
                         + " ({0} on S3, {1} total).".format(len(archives), human_size(sum(size for _, size in archives)))
@@ -3455,57 +3529,29 @@ class ZappaCLI:
 
             self.remove_local_zip()
 
-    def print_logs(self, logs, colorize=True, http=False, non_http=False, force_colorize=None):
-        """
-        Parse, filter and print logs to the console.
-        """
-
+    def _filtered_logs(self, logs, http, non_http):
         for log in logs:
-            timestamp = log["timestamp"]
             message = log["message"]
-            if "START RequestId" in message:
+            if any(marker in message for marker in ("START RequestId", "REPORT RequestId", "END RequestId")):
                 continue
-            if "REPORT RequestId" in message:
-                continue
-            if "END RequestId" in message:
-                continue
+            if http or non_http:
+                if self.is_http_log_entry(message.strip()) != http:
+                    continue
+            yield log
 
-            if not colorize and not force_colorize:
-                if http:
-                    if self.is_http_log_entry(message.strip()):
-                        print("[" + str(timestamp) + "] " + message.strip())
-                elif non_http:
-                    if not self.is_http_log_entry(message.strip()):
-                        print("[" + str(timestamp) + "] " + message.strip())
-                else:
-                    print("[" + str(timestamp) + "] " + message.strip())
+    def print_logs(self, logs, colorize=True, http=False, non_http=False, force_colorize=None):
+        color = (self.vargs or {}).get("color", "auto")
+        force_colorize = True if color == "always" else force_colorize
+        for log in self._filtered_logs(logs, http, non_http):
+            timestamp = str(log["timestamp"])
+            message = log["message"].strip()
+            if force_colorize or (colorize and not is_color_disabled(color)):
+                click.echo(
+                    click.style("[" + timestamp + "] ", fg="green") + self.colorize_log_entry(message),
+                    color=force_colorize,
+                )
             else:
-                if http:
-                    if self.is_http_log_entry(message.strip()):
-                        click.echo(
-                            click.style("[", fg="cyan")
-                            + click.style(str(timestamp), bold=True)
-                            + click.style("]", fg="cyan")
-                            + self.colorize_log_entry(message.strip()),
-                            color=force_colorize,
-                        )
-                elif non_http:
-                    if not self.is_http_log_entry(message.strip()):
-                        click.echo(
-                            click.style("[", fg="cyan")
-                            + click.style(str(timestamp), bold=True)
-                            + click.style("]", fg="cyan")
-                            + self.colorize_log_entry(message.strip()),
-                            color=force_colorize,
-                        )
-                else:
-                    click.echo(
-                        click.style("[", fg="cyan")
-                        + click.style(str(timestamp), bold=True)
-                        + click.style("]", fg="cyan")
-                        + self.colorize_log_entry(message.strip()),
-                        color=force_colorize,
-                    )
+                click.echo(f"[{timestamp}] {click.unstyle(message)}")
 
     def is_http_log_entry(self, string):
         """
@@ -3663,7 +3709,7 @@ class ZappaCLI:
         ]
         for namespace_collision in namespace_collisions:
             if item.startswith(namespace_collision):
-                click.echo(
+                self._echo_status(
                     click.style("Warning!", fg="red", bold=True)
                     + " You may have a namespace collision between "
                     + click.style(item, bold=True)
@@ -3789,7 +3835,7 @@ class ZappaCLI:
         # to check it manually.
         # See: https://github.com/Miserlou/Zappa/pull/1719#issuecomment-471341565
         if "PRIVATE" in self.stage_config.get("endpoint_configuration", []):
-            print(
+            self._echo_status(
                 click.style("Warning!", fg="yellow", bold=True) + " Since you're deploying a private API Gateway endpoint,"
                 " Zappa cannot determine if your function is returning "
                 " a correct status code. You should check your API's response"
@@ -3813,7 +3859,7 @@ class ZappaCLI:
                 i += 1
 
         if req.status_code >= 500:
-            raise ClickException(
+            raise _aws_error(
                 click.style("Warning!", fg="red", bold=True)
                 + " Status check on the deployed lambda failed."
                 + " A GET request to '"
@@ -3829,7 +3875,7 @@ class ZappaCLI:
 ####################################################################
 
 
-def shamelessly_promote():
+def shamelessly_promote(err=False):
     """
     Shamelessly promote our little community.
     """
@@ -3841,22 +3887,25 @@ def shamelessly_promote():
         + click.style("bug", fg="green", bold=True)
         + "? Let us "
         + click.style("know", fg="green", bold=True)
-        + "! :D"
+        + "! :D",
+        err=err,
     )
     click.echo(
         "File bug reports on "
         + click.style("GitHub", bold=True)
         + " here: "
-        + click.style("https://github.com/Zappa/Zappa", fg="cyan", bold=True)
+        + click.style("https://github.com/Zappa/Zappa", fg="cyan", bold=True),
+        err=err,
     )
     click.echo(
         "And join our "
         + click.style("Slack", bold=True)
         + " channel here: "
-        + click.style("https://zappateam.slack.com", fg="cyan", bold=True)
+        + click.style("https://zappateam.slack.com", fg="cyan", bold=True),
+        err=err,
     )
-    click.echo("Love!,")
-    click.echo(" ~ Team " + click.style("Zappa", bold=True) + "!")
+    click.echo("Love!,", err=err)
+    click.echo(" ~ Team " + click.style("Zappa", bold=True) + "!", err=err)
 
 
 def get_noninteractive_reason() -> Optional[str]:
@@ -3898,32 +3947,16 @@ def disable_click_colors():
 
 
 def handle():  # pragma: no cover
-    """
-    Main program execution handler.
-    """
-
+    cli = ZappaCLI()
     try:
-        cli = ZappaCLI()
-        sys.exit(cli.handle())
-    except SystemExit as e:  # pragma: no cover
-        cli.on_exit()
-        sys.exit(e.code)
-
-    except KeyboardInterrupt:  # pragma: no cover
-        cli.on_exit()
-        sys.exit(130)
-    except Exception:
-        cli.on_exit()
-
-        click.echo("Oh no! An " + click.style("error occurred", fg="red", bold=True) + "! :(")
-        click.echo("\n==============\n")
-        import traceback
-
-        traceback.print_exc()
-        click.echo("\n==============\n")
-        shamelessly_promote()
-
-        sys.exit(-1)
+        sys.exit(cli.handle() or EXIT_SUCCESS)
+    except (Exception, KeyboardInterrupt) as exc:
+        sys.exit(cli._emit_error(exc))
+    finally:
+        try:
+            cli.on_exit()
+        except Exception as exc:
+            cli._echo_status(f"Warning! Cleanup failed: {exc}")
 
 
 if __name__ == "__main__":  # pragma: no cover

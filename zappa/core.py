@@ -196,6 +196,10 @@ def build_manylinux_wheel_file_match_pattern(runtime: str, architecture: str) ->
     return manylinux_wheel_file_match_pattern
 
 
+class StackError(EnvironmentError):
+    """CloudFormation could not deploy the application stack."""
+
+
 class Zappa:
     """
     Zappa!
@@ -239,6 +243,8 @@ class Zappa:
         """
         Instantiate this new Zappa instance, loading any custom credentials if necessary.
         """
+
+        self.last_published_version = None
 
         # Set aws_region to None to use the system's region instead
         if aws_region is None:
@@ -836,6 +842,7 @@ class Zappa:
         resp.raw.decode_content = True
 
         progress = tqdm(
+            file=sys.stderr,
             unit="B",
             unit_scale=True,
             total=int(resp.headers.get("Content-Length", 0)),
@@ -950,12 +957,12 @@ class Zappa:
         try:
             self.s3_client.head_bucket(Bucket=bucket_name)
         except botocore.exceptions.ClientError as e:
-            error_code = int(e.response.get("Error", {}).get("Code", 0))
-            if error_code == 403:
+            error_code = str(e.response.get("Error", {}).get("Code"))
+            if error_code == "403":
                 raise EnvironmentError(
                     f"Access denied for S3 bucket '{bucket_name}'. " "Check that your IAM role has s3:ListBucket permission."
                 ) from e
-            if error_code != 404:
+            if error_code != "404":
                 raise
 
             # This is really stupid S3 quirk. Technically, us-east-1 one has no S3,
@@ -985,6 +992,7 @@ class Zappa:
             human_readable_size = human_size(source_size)
             logger.info(f"Uploading {dest_path} ({human_readable_size})..")
             progress = tqdm(
+                file=sys.stderr,
                 total=float(os.path.getsize(source_path)),
                 unit_scale=True,
                 unit="B",
@@ -1017,9 +1025,9 @@ class Zappa:
         except botocore.exceptions.ClientError as e:  # pragma: no cover
             # If a client error is thrown, then check that it was a 404 error.
             # If it was a 404 error, then the bucket does not exist.
-            error_code = int(e.response["Error"]["Code"])
-            if error_code == 404:
+            if str(e.response["Error"]["Code"]) == "404":
                 return False
+            raise
 
         copy_src = {"Bucket": bucket_name, "Key": src_file_name}
         try:
@@ -1331,6 +1339,7 @@ class Zappa:
         response = self.lambda_client.create_function(**kwargs)
         resource_arn = response["FunctionArn"]
         version = response["Version"]
+        self.last_published_version = version
 
         # SnapStart snapshots are created asynchronously after a version is
         # published, and provisioned concurrency can't be configured on a
@@ -1422,6 +1431,7 @@ class Zappa:
         response = self.lambda_client.update_function_code(**kwargs)
         resource_arn = response["FunctionArn"]
         version = response["Version"]
+        self.last_published_version = version
 
         # If SnapStart is enabled, update_lambda_configuration will publish
         # and validate the final version before moving the ALB alias. The
@@ -1564,6 +1574,7 @@ class Zappa:
             logger.info("Publishing new version to capture updated configuration..")
             publish_response = self.lambda_client.publish_version(FunctionName=function_name)
             version = publish_response["Version"]
+            self.last_published_version = version
 
             # SnapStart snapshots/provisioned concurrency are both configured
             # asynchronously after a version is published. Wait for this
@@ -1649,12 +1660,11 @@ class Zappa:
         ):
             raise NotImplementedError("Zappa's rollback functionality is not available for Docker based deployments")
 
-        # Take into account $LATEST
-        if len(response["Versions"]) < versions_back + 1:
+        revisions = [int(revision["Version"]) for revision in response["Versions"] if revision["Version"] != "$LATEST"]
+        if len(revisions) <= versions_back:
             logger.warning(f"We do not have {versions_back} revisions. Aborting")
             return False
 
-        revisions = [int(revision["Version"]) for revision in response["Versions"] if revision["Version"] != "$LATEST"]
         revisions.sort(reverse=True)
 
         response = self.lambda_client.get_function(
@@ -1690,6 +1700,7 @@ class Zappa:
 
         if publish:
             version = response["Version"]
+            self.last_published_version = version
             if (snap_start and snap_start != "None") or provisioned_concurrency is not None:
                 self.wait_until_lambda_function_version_is_active(function_name, version)
 
@@ -1841,7 +1852,9 @@ class Zappa:
         try:
             response = self.lambda_client.list_versions_by_function(FunctionName=function_name)
             return response.get("Versions", [])
-        except Exception:
+        except botocore.exceptions.ClientError as exc:
+            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                raise
             return []
 
     def delete_lambda_function(self, function_name):
@@ -1922,7 +1935,7 @@ class Zappa:
             response = self.lambda_client.create_function_url_config(
                 FunctionName=function_name, AuthType=function_url_config["authorizer"]
             )
-        print("function URL address: {}".format(response["FunctionUrl"]))
+        logger.info("function URL address: {}".format(response["FunctionUrl"]))
         self.update_function_url_policy(function_name, function_url_config)
         return response
 
@@ -1947,10 +1960,10 @@ class Zappa:
                     response = self.lambda_client.update_function_url_config(
                         FunctionName=function_name, AuthType=function_url_config["authorizer"]
                     )
-                print("function URL address: {}".format(response["FunctionUrl"]))
+                logger.info("function URL address: {}".format(response["FunctionUrl"]))
                 self.update_function_url_policy(config["FunctionArn"], function_url_config)
-        else:
-            self.deploy_lambda_function_url(function_name, function_url_config)
+            return response
+        return self.deploy_lambda_function_url(function_name, function_url_config)
 
     def delete_lambda_function_url(self, function_name):
         try:
@@ -1964,7 +1977,7 @@ class Zappa:
         for config in response.get("FunctionUrlConfigs", []):
             resp = self.lambda_client.delete_function_url_config(FunctionName=config["FunctionArn"])
             if resp["ResponseMetadata"]["HTTPStatusCode"] == 204:
-                print("function URL deleted: {}".format(config["FunctionUrl"]))
+                logger.info("function URL deleted: {}".format(config["FunctionUrl"]))
             self.delete_function_url_policy(config["FunctionArn"])
 
     ##
@@ -1973,7 +1986,7 @@ class Zappa:
     def update_lambda_function_url_domains(self, function_name, function_url_domains, certificate_arn, cloudfront_config):
         response = self.lambda_client.list_function_url_configs(FunctionName=function_name, MaxItems=50)
         if not response.get("FunctionUrlConfigs", []):
-            print("no function url configured on lambda, skip setting custom domains")
+            logger.warning("no function url configured on lambda, skip setting custom domains")
         url = response["FunctionUrlConfigs"][0]["FunctionUrl"]
         import urllib
 
@@ -2052,7 +2065,7 @@ class Zappa:
         if not distributions:
             response = self.cloudfront_client.create_distribution(DistributionConfig=config)
             if response["ResponseMetadata"]["HTTPStatusCode"] == 201:
-                print(
+                logger.info(
                     "created cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
                         function_url_domains
                     )
@@ -2068,7 +2081,7 @@ class Zappa:
                 DistributionConfig=new_config, Id=id, IfMatch=distribution["ETag"]
             )
             if response["ResponseMetadata"]["HTTPStatusCode"] == 200:
-                print(
+                logger.info(
                     "update cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
                         function_url_domains
                     )
@@ -3125,7 +3138,8 @@ class Zappa:
                 )
             )
 
-        self.upload_to_s3(template, working_bucket, disable_progress=disable_progress)
+        if not self.upload_to_s3(template, working_bucket, disable_progress=disable_progress):
+            raise StackError("Unable to upload CloudFormation template to S3.")
         if self.boto_session.region_name == "us-gov-west-1":
             url = "https://s3-us-gov-west-1.amazonaws.com/{0}/{1}".format(working_bucket, template)
         else:
@@ -3137,7 +3151,9 @@ class Zappa:
 
         try:
             self.cf_client.describe_stacks(StackName=name)
-        except botocore.client.ClientError:
+        except botocore.client.ClientError as exc:
+            if exc.response["Error"]["Code"] != "ValidationError":
+                raise
             update = False
 
         if update_only and not update:
@@ -3166,7 +3182,7 @@ class Zappa:
             total_resources = len(self.cf_template.resources)
             current_resources = 0
             sr = self.cf_client.get_paginator("list_stack_resources")
-            progress = tqdm(total=total_resources, unit="res", disable=disable_progress)
+            progress = tqdm(file=sys.stderr, total=total_resources, unit="res", disable=disable_progress)
             while True:
                 time.sleep(3)
                 result = self.cf_client.describe_stacks(StackName=name)
@@ -3184,11 +3200,18 @@ class Zappa:
                 if result["Stacks"][0]["StackStatus"] in [
                     "DELETE_COMPLETE",
                     "DELETE_IN_PROGRESS",
+                    "CREATE_FAILED",
+                    "UPDATE_FAILED",
+                    "DELETE_FAILED",
+                    "ROLLBACK_FAILED",
+                    "ROLLBACK_COMPLETE",
                     "ROLLBACK_IN_PROGRESS",
+                    "UPDATE_ROLLBACK_FAILED",
+                    "UPDATE_ROLLBACK_IN_PROGRESS",
                     "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
                     "UPDATE_ROLLBACK_COMPLETE",
                 ]:
-                    raise EnvironmentError(
+                    raise StackError(
                         "Stack creation failed. "
                         "Please check your CloudFormation console. "
                         "You may also need to `undeploy`."
