@@ -18,6 +18,23 @@ _LOG_FORMATTER = ApacheNCSAFormatters.format_log
 _LOG_FORMATTER_WITH_RT = ApacheNCSAFormatters.format_log_with_response_time
 
 
+def _encode_query_string(query):
+    """Encode query parameters, treating a None value as empty.
+
+    API Gateway sends a null value for a parameter without ``=`` (``?flag``),
+    which must reach the application as ``flag=``, not ``flag=None``.
+    """
+    if not query:
+        return ""
+    items = []
+    for key, value in query.items():
+        if isinstance(value, (list, tuple)):
+            items.extend((key, "" if item is None else item) for item in value)
+        else:
+            items.append((key, "" if value is None else value))
+    return urlencode(items, doseq=True)
+
+
 def create_wsgi_request(
     event_info,
     server_name="zappa",
@@ -138,10 +155,10 @@ def process_lambda_payload_v1(event_info):
     # other.
     if "multiValueQueryStringParameters" in event_info:
         query = event_info["multiValueQueryStringParameters"]
-        query_string = urlencode(query, doseq=True) if query else ""
+        query_string = _encode_query_string(query)
     else:
         query = event_info.get("queryStringParameters", {})
-        query_string = urlencode(query) if query else ""
+        query_string = _encode_query_string(query)
     # Systems calling the Lambda (other than API Gateway) may not provide the field requestContext
     # Extract remote_user, authorizer if Authorizer is enabled
     authorizer, remote_user = None, None
@@ -170,7 +187,7 @@ def process_lambda_payload_v2(event_info):
         query_string = event_info["rawQueryString"] or ""
     else:
         query = event_info.get("queryStringParameters", {})
-        query_string = urlencode(query, doseq=True) if query else ""
+        query_string = _encode_query_string(query)
     # Systems calling the Lambda (other than API Gateway) may not provide the field requestContext
     # Extract remote_user, authorizer if Authorizer is enabled
     remote_user = None

@@ -5602,6 +5602,23 @@ class TestZappa(unittest.TestCase):
         expected = "a=A%2CB&b=C%23D"  # unencoded result: "a=A,B&b=C#D"
         self.assertEqual(request["QUERY_STRING"], expected)
 
+    def test_wsgi_query_string_none_value_is_empty(self):
+        # API Gateway sends a null value for a parameter without "=" (?flag).
+        event = {
+            "body": None,
+            "headers": {},
+            "path": "/path/path1",
+            "httpMethod": "GET",
+            "queryStringParameters": {"flag": None, "a": "1"},
+            "requestContext": {},
+        }
+        request = create_wsgi_request(event)
+        self.assertEqual(request["QUERY_STRING"], "flag=&a=1")
+
+        event["multiValueQueryStringParameters"] = {"flag": [None], "a": ["1", None]}
+        request = create_wsgi_request(event)
+        self.assertEqual(request["QUERY_STRING"], "flag=&a=1&a=")
+
     def test_wsgi_query_string_ampersand_unencoded(self):
         event = {
             "body": None,
